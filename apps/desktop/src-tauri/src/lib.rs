@@ -1,0 +1,1622 @@
+mod diagnostics;
+mod firewall;
+mod live_cast;
+mod tray;
+
+use diagnostics::DiagnosticReport;
+use firewall::FirewallStatus;
+use heyosync_adb::{AdbIdentity, AdbTarget, DeployResult};
+use heyosync_capture::{AudioEndpointInfo, CaptureSourceInfo};
+use heyosync_core::{
+    append_log_line, classify_cast_failure, pick_available_tcp_port, prepare_service_ports,
+    AppStateSnapshot, AudioRouteMode, CastMode, PortPrepareReport, QualityPreset,
+    TroubleshootHint, TvDevice, DLNA_MEDIA_PORT_RANGE,
+};
+use heyosync_discovery::{
+    list_lan_interfaces, pick_lan_ip_for_target, DeviceRegistry, LocalInterface,
+};
+use heyosync_dlna::{
+    detect_ffmpeg_capabilities, probe_media_file, DlnaClient, FfmpegCapabilities,
+    HostedMediaHandle, MediaHttpServer, MediaProbeInfo, MediaTranscodeMode, ProbedAudioTrack,
+};
+use heyosync_stream::{
+    PendingPinSession, RemotePinPoll, TvClientError, TvConnectOutcome, TvStreamClient,
+};
+use live_cast::{ActiveLiveSession, LiveSessionDto, StartLiveCastReq};
+use serde::{Deserialize, Serialize};
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+use tokio::sync::Mutex;
+
+const EMBEDDED_TV_VERSION_CODE: u32 = 5;
+
+/// 本地影片直推后端（透明支持免装 DLNA 与 HeyoSync TV Media3 增强端）
+enum MediaTransport {
+    Dlna {
+        av_transport_url: String,
+        rendering_control_url: Option<String>,
+    },
+    HeyoSyncTv {
+        client: Arc<TvStreamClient>,
+    },
+}
+
+struct ActiveMediaSession {
+    video_path: String,
+    subtitle_path: Option<String>,
+    handle: HostedMediaHandle,
+    transport: MediaTransport,
+    server: MediaHttpServer,
+    mode: MediaTranscodeMode,
+    encoder_label: String,
+    probe: MediaProbeInfo,
+    audio_index: usize,
+    base_offset_sec: u64,
+    stream_rev: u32,
+    last_bytes_sent: u64,
+    last_speed_ts: Instant,
+    last_speed_mbs: f32,
+}
+
+impl ActiveMediaSession {
+    fn build_dto(&self) -> MediaSessionDto {
+        let caps = detect_ffmpeg_capabilities();
+        let mut parts = Vec::new();
+        if let Some(ref vc) = self.probe.video_codec {
+            parts.push(vc.to_uppercase());
+        }
+        if let (Some(w), Some(h)) = (self.probe.width, self.probe.height) {
+            parts.push(format!("{w}×{h}"));
+        }
+        if self.probe.is_10bit_or_hdr {
+            parts.push("10-bit/HDR".to_string());
+        }
+        if let Some(mbps) = self.probe.bitrate_mbps {
+            if mbps > 0.5 {
+                parts.push(format!("{mbps:.1} Mbps"));
+            }
+        }
+        let play_url = if self.mode == MediaTranscodeMode::Direct {
+            self.handle.video_url.clone()
+        } else {
+            self.server.transcode_url(
+                &self.handle.video_token,
+                self.mode,
+                self.base_offset_sec,
+                self.audio_index,
+                self.stream_rev,
+            )
+        };
+        MediaSessionDto {
+            title: self.handle.title.clone(),
+            video_path: self.video_path.clone(),
+            subtitle_path: self.subtitle_path.clone(),
+            video_url: play_url,
+            subtitle_detected: self.handle.subtitle_url.is_some(),
+            size_bytes: self.handle.size_bytes,
+            mime: if self.mode == MediaTranscodeMode::Direct {
+                self.handle.mime.to_string()
+            } else {
+                "video/mp2t".to_string()
+            },
+            via_tv_app: matches!(self.transport, MediaTransport::HeyoSyncTv { .. }),
+            tv_version_code: match &self.transport {
+                MediaTransport::HeyoSyncTv { client } => Some(client.hello_ack.version_code),
+                MediaTransport::Dlna { .. } => None,
+            },
+            transcode_mode: self.mode,
+            encoder_label: self.encoder_label.clone(),
+            ffmpeg_available: caps.available,
+            duration_sec: self.probe.duration_sec,
+            video_summary: parts.join(" · "),
+            recommend_compat: self.probe.recommend_compat,
+            recommend_mode: self.probe.recommend_mode,
+            recommend_reason: self.probe.recommend_reason.clone(),
+            audio_tracks: self.probe.audio_tracks.clone(),
+            selected_audio_index: self.audio_index,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaSessionDto {
+    pub title: String,
+    pub video_path: String,
+    pub subtitle_path: Option<String>,
+    pub video_url: String,
+    pub subtitle_detected: bool,
+    pub size_bytes: u64,
+    pub mime: String,
+    pub via_tv_app: bool,
+    pub tv_version_code: Option<u32>,
+    pub transcode_mode: MediaTranscodeMode,
+    pub encoder_label: String,
+    pub ffmpeg_available: bool,
+    pub duration_sec: u64,
+    pub video_summary: String,
+    pub recommend_compat: bool,
+    pub recommend_mode: Option<MediaTranscodeMode>,
+    pub recommend_reason: Option<String>,
+    pub audio_tracks: Vec<ProbedAudioTrack>,
+    pub selected_audio_index: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaPositionDto {
+    pub rel_time_sec: u64,
+    pub duration_sec: u64,
+    pub transport_state: String,
+    pub volume: Option<u8>,
+    pub buffered_pct: u8,
+    pub player_error: Option<String>,
+    pub speed_mbs: f32,
+    pub total_sent_bytes: u64,
+    pub active_streams: usize,
+    pub transcode_mode: MediaTranscodeMode,
+    pub selected_audio_index: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaControlReq {
+    pub action: String,
+    pub value: Option<u64>,
+    pub text_value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbeddedApkInfo {
+    pub available: bool,
+    pub path: String,
+    pub size_bytes: u64,
+    pub version_name: String,
+    pub version_code: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdbDeployReq {
+    pub mode: String, // "5555" | "tls"
+    pub ip: String,
+    pub port: u16,
+    pub pair_port: Option<u16>,
+    pub pair_code: Option<String>,
+}
+
+struct BackendState {
+    registry: Mutex<DeviceRegistry>,
+    snapshot: Mutex<AppStateSnapshot>,
+    preferred_lan_ip: Mutex<Option<Ipv4Addr>>,
+    dlna_client: DlnaClient,
+    active_media: Mutex<Option<ActiveMediaSession>>,
+    active_live: Mutex<Option<ActiveLiveSession>>,
+    pending_pin: Arc<Mutex<Option<PendingPinSession>>>,
+    pending_approved: Arc<Mutex<Option<(Ipv4Addr, Arc<TvStreamClient>)>>>,
+    last_failure: Mutex<Option<TroubleshootHint>>,
+    client_id: String,
+    client_name: String,
+    pubkey_fp: String,
+}
+
+impl BackendState {
+    fn new() -> Self {
+        let recovered = heyosync_capture::recover_if_dirty();
+        if recovered {
+            tracing::info!("启动自检已自动还原上次异常退出遗留的系统音频状态");
+        }
+
+        let registry = DeviceRegistry::new_default_storage();
+        let devices = registry.list();
+        let selected_device_id = devices.first().map(|d| d.id.clone());
+        let target_ip = devices.first().map(|d| d.ip);
+        let host_lan_ip = pick_lan_ip_for_target(target_ip, None).map(|ip| ip.to_string());
+        let fw = firewall::check_firewall_status();
+
+        // 客户端持久指纹（与 ADB RSA 密钥同源，用于 HeyoSync TV 首次 4 位 PIN 信任白名单）
+        let pubkey_fp = AdbIdentity::load_or_create_default()
+            .map(|id| id.pubkey_fingerprint_hex)
+            .unwrap_or_else(|_| uuid::Uuid::new_v4().simple().to_string());
+        let client_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".to_string());
+        let client_id = format!("pc-{}", &pubkey_fp[..pubkey_fp.len().min(16)]);
+
+        let snapshot = AppStateSnapshot {
+            host_lan_ip,
+            firewall_allowed: fw.allowed,
+            devices,
+            selected_device_id,
+            ..AppStateSnapshot::default()
+        };
+
+        Self {
+            registry: Mutex::new(registry),
+            snapshot: Mutex::new(snapshot),
+            preferred_lan_ip: Mutex::new(None),
+            dlna_client: DlnaClient::new(),
+            active_media: Mutex::new(None),
+            active_live: Mutex::new(None),
+            pending_pin: Arc::new(Mutex::new(None)),
+            pending_approved: Arc::new(Mutex::new(None)),
+            last_failure: Mutex::new(None),
+            client_id,
+            client_name,
+            pubkey_fp,
+        }
+    }
+
+    async fn record_failure(&self, category: &str, raw_err: &str) {
+        append_log_line("ERROR", category, raw_err);
+        let hint = classify_cast_failure(raw_err);
+        *self.last_failure.lock().await = Some(hint);
+    }
+
+    async fn clear_failure(&self) {
+        *self.last_failure.lock().await = None;
+    }
+
+    async fn emit_snapshot(&self, app: &AppHandle) {
+        let snap = self.snapshot.lock().await.clone();
+        let _ = app.emit("heyosync://state-patch", snap);
+    }
+
+    async fn stop_all_sessions(&self) {
+        if let Some(old_media) = self.active_media.lock().await.take() {
+            match old_media.transport {
+                MediaTransport::Dlna { av_transport_url, .. } => {
+                    let _ = self.dlna_client.stop(&av_transport_url).await;
+                }
+                MediaTransport::HeyoSyncTv { client } => {
+                    client.stop().await;
+                }
+            }
+            old_media.server.revoke(&old_media.handle).await;
+        }
+        if let Some(old_live) = self.active_live.lock().await.take() {
+            old_live.stop(&self.dlna_client).await;
+        }
+        let mut snap = self.snapshot.lock().await;
+        snap.cast_mode = CastMode::Idle;
+        snap.privacy_masked = false;
+        snap.latency_ms = None;
+        snap.fps = None;
+        snap.bitrate_mbps = None;
+        snap.active_source_title = None;
+        snap.encoder_name = None;
+        snap.audio_route_detail = None;
+        snap.web_receiver_url = None;
+        snap.web_viewers = 0;
+    }
+
+    /// 启动后台轻量轮询，感知用户在电视端直接用遥控器点「允许并永久信任」或「拒绝」
+    fn spawn_remote_pin_watcher(&self, app: AppHandle, target_ip: Ipv4Addr) {
+        let pending_pin = self.pending_pin.clone();
+        let pending_approved = self.pending_approved.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(160)).await;
+                let mut guard = pending_pin.lock().await;
+                let Some(sess) = guard.as_mut() else {
+                    break;
+                };
+                if sess.tv_ip != target_ip {
+                    break;
+                }
+                if sess.is_expired() {
+                    *guard = None;
+                    let _ = app.emit(
+                        "heyosync://pin-approved",
+                        serde_json::json!({ "approved": false, "message": "电视配对码已过期，请重新点击投屏" }),
+                    );
+                    break;
+                }
+                match sess.poll_remote_approval().await {
+                    RemotePinPoll::Waiting => {}
+                    RemotePinPoll::Approved(ack) => {
+                        if let Some(owned) = guard.take() {
+                            let client = Arc::new(owned.into_client(&ack));
+                            *pending_approved.lock().await = Some((target_ip, client));
+                            let _ = app.emit(
+                                "heyosync://pin-approved",
+                                serde_json::json!({ "approved": true }),
+                            );
+                        }
+                        break;
+                    }
+                    RemotePinPoll::Denied => {
+                        *guard = None;
+                        let _ = app.emit(
+                            "heyosync://pin-approved",
+                            serde_json::json!({ "approved": false, "message": "电视端已拒绝本次配对请求" }),
+                        );
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    /// 尝试连接 HeyoSync TV；若需 4 位 PIN 验证则保持 TCP 19840 长连接不断开，确保电视屏幕稳定显示配对码
+    async fn connect_or_wake_tv(
+        &self,
+        app: &AppHandle,
+        dev: &TvDevice,
+        pin: Option<&str>,
+    ) -> Result<Arc<TvStreamClient>, String> {
+        // 0. 若用户刚刚在电视遥控器直接点了「允许并永久信任」，直接取出已认证连接零耗时续投
+        {
+            let mut approved_guard = self.pending_approved.lock().await;
+            if let Some((ip, _)) = approved_guard.as_ref() {
+                if *ip == dev.ip {
+                    if let Some((_, client)) = approved_guard.take() {
+                        return Ok(client);
+                    }
+                }
+            }
+        }
+
+        // 1. 若用户提交了 4 位 PIN，优先复用已建立的待验证 TCP 长连接提交（绝不重连换码）
+        if let Some(code) = pin {
+            let trimmed = code.trim();
+            if trimmed != "__REMOTE_APPROVED__" && !trimmed.is_empty() {
+                let existing = {
+                    let mut guard = self.pending_pin.lock().await;
+                    if guard.as_ref().is_some_and(|s| s.tv_ip == dev.ip && !s.is_expired()) {
+                        guard.take()
+                    } else {
+                        *guard = None;
+                        None
+                    }
+                };
+                if let Some(pending) = existing {
+                    match pending.submit_pin(trimmed).await {
+                        Ok(client) => return Ok(Arc::new(client)),
+                        Err((Some(kept), TvClientError::PinWrong(msg))) => {
+                            *self.pending_pin.lock().await = Some(kept);
+                            self.spawn_remote_pin_watcher(app.clone(), dev.ip);
+                            return Err(format!("PIN_WRONG:{msg}"));
+                        }
+                        Err((_, TvClientError::AuthDenied)) => {
+                            return Err("电视端拒绝了本次连接请求".to_string());
+                        }
+                        Err((_, e)) => return Err(e.to_string()),
+                    }
+                }
+            }
+        } else {
+            // 新发起连接前，关闭可能残留的旧未完成配对连接
+            *self.pending_pin.lock().await = None;
+        }
+
+        let try_begin = || async {
+            TvStreamClient::begin_connect(
+                dev.ip,
+                &self.client_id,
+                &self.client_name,
+                &self.pubkey_fp,
+            )
+            .await
+        };
+
+        let handle_outcome = async |outcome: Result<TvConnectOutcome, TvClientError>| -> Option<Result<Arc<TvStreamClient>, String>> {
+            match outcome {
+                Ok(TvConnectOutcome::Connected(c)) => Some(Ok(Arc::new(c))),
+                Ok(TvConnectOutcome::PinPending(pending)) => {
+                    if let Some(code) = pin.map(str::trim).filter(|s| !s.is_empty() && *s != "__REMOTE_APPROVED__") {
+                        match pending.submit_pin(code).await {
+                            Ok(client) => Some(Ok(Arc::new(client))),
+                            Err((Some(kept), TvClientError::PinWrong(msg))) => {
+                                *self.pending_pin.lock().await = Some(kept);
+                                self.spawn_remote_pin_watcher(app.clone(), dev.ip);
+                                Some(Err(format!("PIN_WRONG:{msg}")))
+                            }
+                            Err((_, TvClientError::AuthDenied)) => {
+                                Some(Err("电视端拒绝了本次连接请求".to_string()))
+                            }
+                            Err((_, e)) => Some(Err(e.to_string())),
+                        }
+                    } else {
+                        // 关键：保留活跃 TCP 19840 连接不释放，让电视屏幕稳稳展示 4 位配对码！
+                        *self.pending_pin.lock().await = Some(pending);
+                        self.spawn_remote_pin_watcher(app.clone(), dev.ip);
+                        Some(Err("PIN_REQUIRED".to_string()))
+                    }
+                }
+                Err(TvClientError::AuthDenied) => Some(Err("电视端拒绝了本次连接请求".to_string())),
+                Err(_) => None,
+            }
+        };
+
+        if let Some(res) = handle_outcome(try_begin().await).await {
+            return res;
+        }
+
+        // 尝试通过 ADB 静默远程拉起已装 TV 端（自动唤醒闭环）
+        let adb_target = if let Some(p) = dev.adb_legacy_port {
+            Some(AdbTarget::Legacy { ip: dev.ip, port: p })
+        } else {
+            dev.adb_tls_conn.map(|p| AdbTarget::WirelessTls {
+                ip: dev.ip,
+                connect_port: p,
+                pair_port: None,
+                pair_code: None,
+            })
+        };
+
+        if let Some(target) = adb_target {
+            tracing::info!("尝试通过 ADB 自动拉起 {} 上的 HeyoSync TV...", dev.name);
+            if heyosync_adb::launch_tv_app(target).await.is_ok() {
+                for _ in 0..7 {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    if let Some(res) = handle_outcome(try_begin().await).await {
+                        return res;
+                    }
+                }
+            }
+        }
+
+        Err(format!(
+            "无法连接到「{}」上的 HeyoSync TV（请先在电视打开 HeyoSync TV，或点右上角闪电图标远程装端）",
+            dev.name
+        ))
+    }
+}
+
+/// 定位内嵌或工程构建产出的 HeyoSync TV Release APK
+fn locate_embedded_apk(app: &AppHandle) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(res_dir) = app.path().resource_dir() {
+        candidates.push(res_dir.join("resources").join("heyosync-tv.apk"));
+        candidates.push(res_dir.join("heyosync-tv.apk"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("resources").join("heyosync-tv.apk"));
+            candidates.push(dir.join("heyosync-tv.apk"));
+        }
+    }
+    // 开发期工作区兜底路径
+    candidates.push(PathBuf::from("apps/desktop/src-tauri/resources/heyosync-tv.apk"));
+    candidates.push(PathBuf::from(
+        "apps/tv-android/app/build/outputs/apk/release/app-release.apk",
+    ));
+    candidates.into_iter().find(|p| p.exists())
+}
+
+#[tauri::command]
+async fn get_embedded_apk_info(app: AppHandle) -> Result<EmbeddedApkInfo, String> {
+    if let Some(p) = locate_embedded_apk(&app) {
+        let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        Ok(EmbeddedApkInfo {
+            available: true,
+            path: p.to_string_lossy().into_owned(),
+            size_bytes: size,
+            version_name: "0.1.4".to_string(),
+            version_code: EMBEDDED_TV_VERSION_CODE,
+        })
+    } else {
+        Ok(EmbeddedApkInfo {
+            available: false,
+            path: String::new(),
+            size_bytes: 0,
+            version_name: "0.1.4".to_string(),
+            version_code: EMBEDDED_TV_VERSION_CODE,
+        })
+    }
+}
+
+#[tauri::command]
+async fn adb_deploy_tv(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+    req: AdbDeployReq,
+) -> Result<DeployResult, String> {
+    let apk_path = locate_embedded_apk(&app)
+        .ok_or_else(|| "未找到内嵌的 heyosync-tv.apk，请先运行 scripts/build-embed-apk.ps1".to_string())?;
+    let ip: Ipv4Addr = req
+        .ip
+        .trim()
+        .parse()
+        .map_err(|_| "请输入有效的电视 IPv4 地址".to_string())?;
+
+    let target = if req.mode == "tls" {
+        AdbTarget::WirelessTls {
+            ip,
+            connect_port: req.port,
+            pair_port: req.pair_port,
+            pair_code: req.pair_code,
+        }
+    } else {
+        AdbTarget::Legacy { ip, port: req.port }
+    };
+
+    let app_for_cb = app.clone();
+    let result = heyosync_adb::deploy_tv_apk(target, &apk_path, EMBEDDED_TV_VERSION_CODE, move |p| {
+        let _ = app_for_cb.emit("heyosync://adb-progress", p);
+    })
+    .await;
+    let result = match result {
+        Ok(r) => {
+            state.clear_failure().await;
+            r
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            state.record_failure("adb", &msg).await;
+            return Err(msg);
+        }
+    };
+
+    // 部署并拉起后，自动刷新一次设备发现让新上线的 HeyoSync TV 立刻出现在顶部灵动胶囊中
+    let devices = {
+        let mut reg = state.registry.lock().await;
+        let _ = reg.add_manual_ip(ip).await;
+        reg.refresh_scan().await
+    };
+    {
+        let mut snap = state.snapshot.lock().await;
+        snap.devices = devices;
+    }
+    state.emit_snapshot(&app).await;
+    Ok(result)
+}
+
+#[tauri::command]
+async fn adb_launch_tv(state: State<'_, BackendState>, device_id: String) -> Result<(), String> {
+    let dev = state
+        .registry
+        .lock()
+        .await
+        .get_by_id(&device_id)
+        .cloned()
+        .ok_or_else(|| "未找到指定电视设备".to_string())?;
+    let target = if let Some(p) = dev.adb_legacy_port {
+        AdbTarget::Legacy { ip: dev.ip, port: p }
+    } else if let Some(p) = dev.adb_tls_conn {
+        AdbTarget::WirelessTls {
+            ip: dev.ip,
+            connect_port: p,
+            pair_port: None,
+            pair_code: None,
+        }
+    } else {
+        return Err("该电视未检测到已开放的 ADB 端口".to_string());
+    };
+    heyosync_adb::launch_tv_app(target)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_state_snapshot(state: State<'_, BackendState>) -> Result<AppStateSnapshot, String> {
+    Ok(state.snapshot.lock().await.clone())
+}
+
+#[tauri::command]
+async fn list_lan_nics() -> Result<Vec<LocalInterface>, String> {
+    Ok(list_lan_interfaces())
+}
+
+#[tauri::command]
+async fn list_capture_sources() -> Result<Vec<CaptureSourceInfo>, String> {
+    tokio::task::spawn_blocking(heyosync_capture::list_capture_sources)
+        .await
+        .map_err(|e| format!("枚举桌面源失败: {e}"))
+}
+
+#[tauri::command]
+async fn list_audio_endpoints() -> Result<Vec<AudioEndpointInfo>, String> {
+    tokio::task::spawn_blocking(heyosync_capture::list_playback_endpoints)
+        .await
+        .map_err(|e| format!("枚举音频设备失败: {e}"))
+}
+
+#[tauri::command]
+async fn set_preferred_lan_ip(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+    ip: Option<String>,
+) -> Result<Option<String>, String> {
+    let parsed = match ip {
+        Some(s) if !s.trim().is_empty() => Some(
+            s.trim()
+                .parse::<Ipv4Addr>()
+                .map_err(|_| "无效的 IPv4 地址".to_string())?,
+        ),
+        _ => None,
+    };
+    *state.preferred_lan_ip.lock().await = parsed;
+    let selected_ip = {
+        let snap = state.snapshot.lock().await;
+        snap.selected_device_id
+            .as_ref()
+            .and_then(|id| snap.devices.iter().find(|d| &d.id == id))
+            .map(|d| d.ip)
+    };
+    let chosen = pick_lan_ip_for_target(selected_ip, parsed).map(|i| i.to_string());
+    {
+        let mut snap = state.snapshot.lock().await;
+        snap.host_lan_ip = chosen.clone();
+    }
+    state.emit_snapshot(&app).await;
+    Ok(chosen)
+}
+
+#[tauri::command]
+async fn scan_devices(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+) -> Result<Vec<TvDevice>, String> {
+    let devices = {
+        let mut reg = state.registry.lock().await;
+        reg.refresh_scan().await
+    };
+    let pref = *state.preferred_lan_ip.lock().await;
+    {
+        let mut snap = state.snapshot.lock().await;
+        snap.devices = devices.clone();
+        let still_exists = snap
+            .selected_device_id
+            .as_ref()
+            .is_some_and(|id| devices.iter().any(|d| &d.id == id));
+        if !still_exists {
+            snap.selected_device_id = devices.first().map(|d| d.id.clone());
+        }
+        let target_ip = snap
+            .selected_device_id
+            .as_ref()
+            .and_then(|id| devices.iter().find(|d| &d.id == id))
+            .map(|d| d.ip);
+        snap.host_lan_ip = pick_lan_ip_for_target(target_ip, pref).map(|ip| ip.to_string());
+    }
+    state.emit_snapshot(&app).await;
+    Ok(devices)
+}
+
+#[tauri::command]
+async fn add_manual_ip(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+    ip: String,
+) -> Result<TvDevice, String> {
+    let parsed: Ipv4Addr = ip
+        .trim()
+        .parse()
+        .map_err(|_| "请输入有效的局域网 IPv4 地址（例如 192.168.1.42）".to_string())?;
+    let (added, devices) = {
+        let mut reg = state.registry.lock().await;
+        let dev = reg.add_manual_ip(parsed).await;
+        (dev, reg.list())
+    };
+    let pref = *state.preferred_lan_ip.lock().await;
+    {
+        let mut snap = state.snapshot.lock().await;
+        snap.devices = devices;
+        snap.selected_device_id = Some(added.id.clone());
+        snap.host_lan_ip = pick_lan_ip_for_target(Some(added.ip), pref).map(|i| i.to_string());
+    }
+    state.emit_snapshot(&app).await;
+    Ok(added)
+}
+
+#[tauri::command]
+async fn select_device(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+    device_id: String,
+) -> Result<(), String> {
+    let pref = *state.preferred_lan_ip.lock().await;
+    {
+        let mut snap = state.snapshot.lock().await;
+        if let Some(dev) = snap.devices.iter().find(|d| d.id == device_id).cloned() {
+            snap.selected_device_id = Some(dev.id);
+            snap.host_lan_ip = pick_lan_ip_for_target(Some(dev.ip), pref).map(|i| i.to_string());
+        } else {
+            return Err("未找到指定的电视设备".to_string());
+        }
+    }
+    state.emit_snapshot(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_preferences(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+    audio_mode: Option<AudioRouteMode>,
+    isolate_app_audio: Option<bool>,
+    quality: Option<QualityPreset>,
+) -> Result<(), String> {
+    let mut new_audio_strategy = None;
+    if let Some(mode) = audio_mode {
+        let mut live_guard = state.active_live.lock().await;
+        if let Some(live) = live_guard.as_mut() {
+            let (strategy, _hint) = live.switch_audio_mode(mode).await;
+            new_audio_strategy = Some(strategy);
+        }
+    }
+
+    {
+        let mut snap = state.snapshot.lock().await;
+        if let Some(a) = audio_mode {
+            snap.audio_mode = a;
+        }
+        if let Some(iso) = isolate_app_audio {
+            snap.isolate_app_audio = iso;
+        }
+        if let Some(q) = quality {
+            snap.quality = q;
+        }
+        if let Some(strat) = new_audio_strategy {
+            snap.audio_route_detail = Some(strat);
+        }
+    }
+    state.emit_snapshot(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn start_live_cast(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+    req: StartLiveCastReq,
+) -> Result<LiveSessionDto, String> {
+    let sources = tokio::task::spawn_blocking(heyosync_capture::list_capture_sources)
+        .await
+        .map_err(|e| format!("读取捕获源失败: {e}"))?;
+
+    let source = sources
+        .iter()
+        .find(|s| s.id == req.source_id)
+        .cloned()
+        .or_else(|| {
+            if req.source_id == "primary" {
+                sources.into_iter().next()
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| "所选显示器或窗口已不存在，请刷新窗口列表".to_string())?;
+
+    state.stop_all_sessions().await;
+
+    let (quality, audio_mode, isolate_app_audio, selected_id) = {
+        let snap = state.snapshot.lock().await;
+        (
+            snap.quality,
+            snap.audio_mode,
+            snap.isolate_app_audio,
+            req.device_id
+                .clone()
+                .or_else(|| snap.selected_device_id.clone()),
+        )
+    };
+
+    let target_dev = if let Some(ref id) = selected_id {
+        state.registry.lock().await.get_by_id(id).cloned()
+    } else {
+        None
+    };
+
+    let pref = *state.preferred_lan_ip.lock().await;
+    let lan_ip = pick_lan_ip_for_target(target_dev.as_ref().map(|d| d.ip), pref)
+        .ok_or_else(|| "未检测到可用的物理局域网网卡 IP".to_string())?;
+
+    // 根据传输模式建立私有低延迟 TV 连接（含自动拉起 + 4 位 PIN）或 DLNA 实时 TS
+    let tv_client = if req.transport == "heyosync-tv" {
+        let dev = target_dev
+            .as_ref()
+            .ok_or_else(|| "请先在顶部胶囊选择一台已安装 HeyoSync TV 的电视".to_string())?;
+        Some(state.connect_or_wake_tv(&app, dev, req.pin.as_deref()).await?)
+    } else {
+        None
+    };
+
+    let dlna_target = if req.transport == "dlna-ts" {
+        let dev = target_dev
+            .ok_or_else(|| "请先在顶部胶囊选择一台局域网电视".to_string())?;
+        let av_url = dev.dlna_av_transport.ok_or_else(|| {
+            format!(
+                "「{}」未提供 DLNA 播放接口，建议改用「网页极速」通道",
+                dev.name
+            )
+        })?;
+        Some((av_url, req.pseudo_content_length.unwrap_or(true)))
+    } else {
+        None
+    };
+
+    let live = match ActiveLiveSession::start(
+        app.clone(),
+        source,
+        lan_ip,
+        quality,
+        audio_mode,
+        isolate_app_audio,
+        tv_client,
+        dlna_target,
+        state.dlna_client.clone(),
+    )
+    .await
+    {
+        Ok(s) => {
+            state.clear_failure().await;
+            s
+        }
+        Err(e) => {
+            state.record_failure("live-cast", &e).await;
+            return Err(e);
+        }
+    };
+
+    let dto = live.dto.clone();
+    let mode = if req.transport == "web" {
+        CastMode::WebReceiver
+    } else {
+        CastMode::ScreenLive
+    };
+
+    *state.active_live.lock().await = Some(live);
+
+    {
+        let mut snap = state.snapshot.lock().await;
+        snap.host_lan_ip = Some(lan_ip.to_string());
+        snap.cast_mode = mode;
+        snap.privacy_masked = false;
+        snap.active_source_title = Some(dto.source_title.clone());
+        snap.encoder_name = Some(dto.encoder_name.clone());
+        snap.audio_route_detail = Some(dto.audio_strategy.clone());
+        snap.web_receiver_url = Some(dto.web_url.clone());
+        snap.web_viewers = 0;
+    }
+    state.emit_snapshot(&app).await;
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn get_active_live(
+    state: State<'_, BackendState>,
+) -> Result<Option<LiveSessionDto>, String> {
+    let guard = state.active_live.lock().await;
+    Ok(guard.as_ref().map(|s| s.dto.clone()))
+}
+
+#[tauri::command]
+async fn toggle_privacy_mask(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+    masked: bool,
+) -> Result<bool, String> {
+    {
+        let guard = state.active_live.lock().await;
+        if let Some(live) = guard.as_ref() {
+            live.set_privacy_masked(masked).await;
+        } else {
+            return Err("当前没有进行中的实时投屏会话".to_string());
+        }
+    }
+    {
+        let mut snap = state.snapshot.lock().await;
+        snap.privacy_masked = masked;
+    }
+    state.emit_snapshot(&app).await;
+    Ok(masked)
+}
+
+#[tauri::command]
+async fn rotate_web_token(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+) -> Result<LiveSessionDto, String> {
+    let dto = {
+        let mut guard = state.active_live.lock().await;
+        let live = guard
+            .as_mut()
+            .ok_or_else(|| "当前没有活跃的网页极速端会话".to_string())?;
+        live.rotate_web_token().await
+    };
+    {
+        let mut snap = state.snapshot.lock().await;
+        snap.web_receiver_url = Some(dto.web_url.clone());
+    }
+    state.emit_snapshot(&app).await;
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn get_ffmpeg_capabilities() -> Result<FfmpegCapabilities, String> {
+    tokio::task::spawn_blocking(detect_ffmpeg_capabilities)
+        .await
+        .map_err(|e| format!("检测转码能力中断: {e}"))
+}
+
+#[tauri::command]
+async fn push_local_media(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+    device_id: String,
+    video_path: String,
+    subtitle_path: Option<String>,
+    pin: Option<String>,
+    transcode_mode: Option<MediaTranscodeMode>,
+    start_sec: Option<u64>,
+    audio_index: Option<usize>,
+) -> Result<MediaSessionDto, String> {
+    let dev = {
+        let reg = state.registry.lock().await;
+        reg.get_by_id(&device_id).cloned()
+    }
+    .ok_or_else(|| "请先选择一台局域网电视".to_string())?;
+
+    let mode = transcode_mode.unwrap_or(MediaTranscodeMode::Direct);
+    let caps = tokio::task::spawn_blocking(detect_ffmpeg_capabilities)
+        .await
+        .unwrap_or(FfmpegCapabilities {
+            available: false,
+            ffmpeg_path: None,
+            ffprobe_path: None,
+            video_encoder: String::new(),
+            is_hardware: false,
+            cuda_full_pipeline: false,
+        });
+    if mode != MediaTranscodeMode::Direct && !caps.available {
+        return Err("本机未检测到 ffmpeg，无法开启兼容转码（请安装 ffmpeg 或使用原画直推）".to_string());
+    }
+
+    state.stop_all_sessions().await;
+
+    let pref = *state.preferred_lan_ip.lock().await;
+    let lan_ip = pick_lan_ip_for_target(Some(dev.ip), pref)
+        .ok_or_else(|| "未检测到可用的物理局域网网卡 IP".to_string())?;
+
+    let (media_port, avoided) = pick_available_tcp_port(lan_ip, DLNA_MEDIA_PORT_RANGE);
+    if avoided {
+        append_log_line(
+            "WARN",
+            "ports",
+            &format!("DLNA 本地媒体首选端口被占用，已自动避让至端口 {media_port}"),
+        );
+    }
+    let server = match MediaHttpServer::start(lan_ip, media_port).await {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = format!("启动局域网媒体服务失败: {e}");
+            state.record_failure("dlna-server", &msg).await;
+            return Err(msg);
+        }
+    };
+
+    let handle = server
+        .register_video(
+            Path::new(&video_path),
+            subtitle_path.as_deref().map(Path::new),
+        )
+        .await
+        .map_err(|e| format!("读取本地视频文件失败: {e}"))?;
+
+    let probe = probe_media_file(Path::new(&video_path), handle.size_bytes).await;
+    server
+        .set_video_dims(&handle.video_token, probe.width.zip(probe.height))
+        .await;
+    let base_offset = start_sec.unwrap_or(0);
+    let chosen_audio = audio_index.unwrap_or(0);
+    let stream_rev = 1u32;
+
+    let (target_url, target_mime, target_size, encoder_label) = match mode {
+        MediaTranscodeMode::Direct => (
+            handle.video_url.clone(),
+            handle.mime,
+            handle.size_bytes,
+            "零转码原画直推".to_string(),
+        ),
+        MediaTranscodeMode::AudioCompat => (
+            server.transcode_url(&handle.video_token, mode, base_offset, chosen_audio, stream_rev),
+            "video/mp2t",
+            0,
+            "视频原画直通 + AAC 音频".to_string(),
+        ),
+        MediaTranscodeMode::Compat1080p => (
+            server.transcode_url(&handle.video_token, mode, base_offset, chosen_audio, stream_rev),
+            "video/mp2t",
+            0,
+            if caps.cuda_full_pipeline && probe.width.is_some() {
+                "1080p 全 GPU 转码 (CUDA+NVENC)".to_string()
+            } else if caps.is_hardware {
+                format!("1080p 硬件转码 ({})", caps.video_encoder)
+            } else {
+                "1080p 软编转码 (libx264)".to_string()
+            },
+        ),
+    };
+
+    // 重要防死锁：实时兼容转码流严禁同时挂载独立静态外挂字幕文件，防止 ExoPlayer MergingMediaSource 时间轴互等卡死在 BUFFERING
+    let effective_sub_url = if mode == MediaTranscodeMode::Direct {
+        handle.subtitle_url.as_deref()
+    } else {
+        None
+    };
+    let effective_sub_pair = if mode == MediaTranscodeMode::Direct {
+        match (&handle.subtitle_url, &handle.subtitle_ext) {
+            (Some(u), Some(ext)) => Some((u.as_str(), ext.as_str())),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    // 优先走 HeyoSync TV 原生 Media3 增强端，否则无缝回退免装 DLNA
+    let transport = if dev.app_online || dev.has_tv_app {
+        match state.connect_or_wake_tv(&app, &dev, pin.as_deref()).await {
+            Ok(client) => {
+                if let Err(err) = client
+                    .push_direct_media(&target_url, effective_sub_url, &handle.title)
+                    .await
+                {
+                    server.revoke(&handle).await;
+                    return Err(format!("推送至 HeyoSync TV 失败: {err}"));
+                }
+                MediaTransport::HeyoSyncTv { client }
+            }
+            Err(e) if e == "PIN_REQUIRED" || e.starts_with("PIN_WRONG:") => {
+                server.revoke(&handle).await;
+                return Err(e);
+            }
+            Err(_) if dev.dlna_av_transport.is_some() => {
+                let av_url = dev.dlna_av_transport.clone().unwrap();
+                if let Err(err) = state
+                    .dlna_client
+                    .play_media(
+                        &av_url,
+                        &target_url,
+                        &handle.title,
+                        target_mime,
+                        target_size,
+                        effective_sub_pair,
+                    )
+                    .await
+                {
+                    server.revoke(&handle).await;
+                    return Err(format!("推送至电视失败: {err}"));
+                }
+                MediaTransport::Dlna {
+                    av_transport_url: av_url,
+                    rendering_control_url: dev.dlna_rendering_ctrl,
+                }
+            }
+            Err(e) => {
+                server.revoke(&handle).await;
+                return Err(e);
+            }
+        }
+    } else {
+        let av_url = dev.dlna_av_transport.clone().ok_or_else(|| {
+            format!(
+                "「{}」未发现 DLNA 或 HeyoSync TV 服务，请重新扫描或使用 ADB 远程装端",
+                dev.name
+            )
+        })?;
+        if let Err(err) = state
+            .dlna_client
+            .play_media(
+                &av_url,
+                &target_url,
+                &handle.title,
+                target_mime,
+                target_size,
+                effective_sub_pair,
+            )
+            .await
+        {
+            server.revoke(&handle).await;
+            return Err(format!("推送至电视失败: {err}"));
+        }
+        MediaTransport::Dlna {
+            av_transport_url: av_url,
+            rendering_control_url: dev.dlna_rendering_ctrl,
+        }
+    };
+
+    let session = ActiveMediaSession {
+        video_path,
+        subtitle_path,
+        handle,
+        transport,
+        server,
+        mode,
+        encoder_label,
+        probe,
+        audio_index: chosen_audio,
+        base_offset_sec: base_offset,
+        stream_rev,
+        last_bytes_sent: 0,
+        last_speed_ts: Instant::now(),
+        last_speed_mbs: 0.0,
+    };
+    let dto = session.build_dto();
+    *state.active_media.lock().await = Some(session);
+
+    {
+        let mut snap = state.snapshot.lock().await;
+        snap.cast_mode = CastMode::MediaDirect;
+    }
+    state.emit_snapshot(&app).await;
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn get_active_media(
+    state: State<'_, BackendState>,
+) -> Result<Option<MediaSessionDto>, String> {
+    let guard = state.active_media.lock().await;
+    Ok(guard.as_ref().map(ActiveMediaSession::build_dto))
+}
+
+#[tauri::command]
+async fn control_media(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+    req: MediaControlReq,
+) -> Result<(), String> {
+    if req.action == "stop" {
+        return stop_session(app, state).await;
+    }
+    let mut guard = state.active_media.lock().await;
+    let session = guard
+        .as_mut()
+        .ok_or_else(|| "当前没有正在播放的直推影片".to_string())?;
+
+    // 兼容转码模式下，拖动进度条与切换音轨通过重定位 FFmpeg 流式 URL 实现秒级无损跳转
+    if session.mode != MediaTranscodeMode::Direct
+        && matches!(req.action.as_str(), "seek" | "audio_track")
+    {
+        if req.action == "seek" {
+            let sec = req.value.ok_or_else(|| "缺少跳转秒数".to_string())?;
+            session.base_offset_sec = sec;
+        } else if req.action == "audio_track" {
+            let idx = req.value.unwrap_or(0) as usize;
+            // 保留当前播放位置重开新音轨流
+            if let MediaTransport::HeyoSyncTv { ref client } = session.transport {
+                if let Some(tel) = client.latest_telemetry().await {
+                    let pos_sec = tel.get("position_ms").and_then(|v| v.as_u64()).unwrap_or(0) / 1000;
+                    session.base_offset_sec = session.base_offset_sec.saturating_add(pos_sec);
+                }
+            }
+            session.audio_index = idx;
+        }
+        session.stream_rev = session.stream_rev.saturating_add(1);
+        let next_url = session.server.transcode_url(
+            &session.handle.video_token,
+            session.mode,
+            session.base_offset_sec,
+            session.audio_index,
+            session.stream_rev,
+        );
+        match &session.transport {
+            MediaTransport::HeyoSyncTv { client } => {
+                client
+                    .push_direct_media(&next_url, None, &session.handle.title)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            MediaTransport::Dlna {
+                av_transport_url, ..
+            } => {
+                state
+                    .dlna_client
+                    .play_media(
+                        av_transport_url,
+                        &next_url,
+                        &session.handle.title,
+                        "video/mp2t",
+                        0,
+                        None,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        return Ok(());
+    }
+
+    if req.action == "audio_track" {
+        session.audio_index = req.value.unwrap_or(0) as usize;
+    }
+
+    match &session.transport {
+        MediaTransport::HeyoSyncTv { client } => {
+            let val_str = req
+                .text_value
+                .clone()
+                .or_else(|| req.value.map(|v| v.to_string()));
+            client
+                .send_media_cmd(&req.action, val_str)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        MediaTransport::Dlna {
+            av_transport_url,
+            rendering_control_url,
+        } => match req.action.as_str() {
+            "play" => state
+                .dlna_client
+                .play(av_transport_url)
+                .await
+                .map_err(|e| e.to_string())?,
+            "pause" => state
+                .dlna_client
+                .pause(av_transport_url)
+                .await
+                .map_err(|e| e.to_string())?,
+            "seek" => {
+                let sec = req.value.ok_or_else(|| "缺少跳转秒数".to_string())?;
+                state
+                    .dlna_client
+                    .seek_seconds(av_transport_url, sec)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            "volume" => {
+                let vol = req.value.unwrap_or(50).min(100) as u8;
+                let rc_url = rendering_control_url
+                    .as_deref()
+                    .ok_or_else(|| "该电视未提供 DLNA 音量控制接口".to_string())?;
+                state
+                    .dlna_client
+                    .set_volume(rc_url, vol)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            other => return Err(format!("免装 DLNA 模式暂不支持动作: {other}")),
+        },
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_media_position(state: State<'_, BackendState>) -> Result<MediaPositionDto, String> {
+    let mut guard = state.active_media.lock().await;
+    let session = guard
+        .as_mut()
+        .ok_or_else(|| "当前没有活跃影片会话".to_string())?;
+
+    // 计算服务端实时向电视推送文件的局域网真实速率（MB/s）
+    let xfer = session.server.transfer_snapshot();
+    let now = Instant::now();
+    let dt = now.duration_since(session.last_speed_ts).as_secs_f32();
+    if dt >= 0.45 {
+        let delta = xfer.bytes_sent.saturating_sub(session.last_bytes_sent);
+        session.last_speed_mbs = (delta as f32 / (1024.0 * 1024.0)) / dt;
+        session.last_bytes_sent = xfer.bytes_sent;
+        session.last_speed_ts = now;
+    }
+    let speed_mbs = (session.last_speed_mbs * 10.0).round() / 10.0;
+    let mode = session.mode;
+    let offset_sec = if mode == MediaTranscodeMode::Direct {
+        0
+    } else {
+        session.base_offset_sec
+    };
+    let probed_dur = session.probe.duration_sec;
+    let selected_audio = session.audio_index;
+
+    match &session.transport {
+        MediaTransport::HeyoSyncTv { client } => {
+            if let Some(tel) = client.latest_telemetry().await {
+                let pos_sec = tel.get("position_ms").and_then(|v| v.as_u64()).unwrap_or(0) / 1000;
+                let dur_sec = tel.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0) / 1000;
+                let playing = tel.get("playing").and_then(|v| v.as_bool()).unwrap_or(false);
+                let pb_state = tel
+                    .get("playback_state")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        if playing {
+                            "PLAYING".to_string()
+                        } else {
+                            "BUFFERING".to_string()
+                        }
+                    });
+                let buffered_pct = tel
+                    .get("buffered_pct")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+                    .min(100) as u8;
+                let player_error = tel
+                    .get("player_error")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                return Ok(MediaPositionDto {
+                    rel_time_sec: offset_sec.saturating_add(pos_sec),
+                    duration_sec: if dur_sec > 0 { dur_sec } else { probed_dur },
+                    transport_state: pb_state,
+                    volume: Some(100),
+                    buffered_pct,
+                    player_error,
+                    speed_mbs,
+                    total_sent_bytes: xfer.bytes_sent,
+                    active_streams: xfer.active_streams,
+                    transcode_mode: mode,
+                    selected_audio_index: selected_audio,
+                });
+            }
+            Ok(MediaPositionDto {
+                rel_time_sec: offset_sec,
+                duration_sec: probed_dur,
+                transport_state: "BUFFERING".to_string(),
+                volume: Some(100),
+                buffered_pct: 0,
+                player_error: None,
+                speed_mbs,
+                total_sent_bytes: xfer.bytes_sent,
+                active_streams: xfer.active_streams,
+                transcode_mode: mode,
+                selected_audio_index: selected_audio,
+            })
+        }
+        MediaTransport::Dlna {
+            av_transport_url,
+            rendering_control_url,
+        } => {
+            let info = state
+                .dlna_client
+                .get_position_info(av_transport_url, rendering_control_url.as_deref())
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(MediaPositionDto {
+                rel_time_sec: offset_sec.saturating_add(info.rel_time_sec),
+                duration_sec: if info.duration_sec > 0 {
+                    info.duration_sec
+                } else {
+                    probed_dur
+                },
+                transport_state: info.transport_state,
+                volume: info.volume,
+                buffered_pct: 0,
+                player_error: None,
+                speed_mbs,
+                total_sent_bytes: xfer.bytes_sent,
+                active_streams: xfer.active_streams,
+                transcode_mode: mode,
+                selected_audio_index: selected_audio,
+            })
+        }
+    }
+}
+
+#[tauri::command]
+async fn cancel_pin_pairing(state: State<'_, BackendState>) -> Result<(), String> {
+    *state.pending_pin.lock().await = None;
+    *state.pending_approved.lock().await = None;
+    Ok(())
+}
+
+#[tauri::command]
+async fn stop_session(app: AppHandle, state: State<'_, BackendState>) -> Result<(), String> {
+    state.stop_all_sessions().await;
+    state.emit_snapshot(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn check_and_fix_firewall(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+    apply: bool,
+) -> Result<FirewallStatus, String> {
+    let fw_res = tokio::task::spawn_blocking(move || {
+        if apply {
+            firewall::apply_firewall_rule_elevated()
+        } else {
+            Ok(firewall::check_firewall_status())
+        }
+    })
+    .await
+    .map_err(|e| format!("检测任务中断: {e}"))?;
+
+    let fw = match fw_res {
+        Ok(st) => {
+            if st.allowed {
+                state.clear_failure().await;
+            } else if apply {
+                state.record_failure("firewall", &st.message).await;
+            }
+            st
+        }
+        Err(err) => {
+            state.record_failure("firewall", &err).await;
+            return Err(err);
+        }
+    };
+
+    {
+        let mut snap = state.snapshot.lock().await;
+        snap.firewall_allowed = fw.allowed;
+    }
+    state.emit_snapshot(&app).await;
+    Ok(fw)
+}
+
+#[tauri::command]
+async fn prepare_ports(state: State<'_, BackendState>) -> Result<PortPrepareReport, String> {
+    let pref = *state.preferred_lan_ip.lock().await;
+    let selected_ip = {
+        let snap = state.snapshot.lock().await;
+        snap.selected_device_id
+            .as_ref()
+            .and_then(|id| snap.devices.iter().find(|d| &d.id == id))
+            .map(|d| d.ip)
+    };
+    let bind_ip = pick_lan_ip_for_target(selected_ip, pref).unwrap_or(Ipv4Addr::LOCALHOST);
+    tokio::task::spawn_blocking(move || prepare_service_ports(bind_ip))
+        .await
+        .map_err(|e| format!("端口准备检查中断: {e}"))
+}
+
+#[tauri::command]
+async fn run_cast_diagnostics(state: State<'_, BackendState>) -> Result<DiagnosticReport, String> {
+    let pref = *state.preferred_lan_ip.lock().await;
+    let selected_dev = {
+        let snap = state.snapshot.lock().await;
+        snap.selected_device_id
+            .as_ref()
+            .and_then(|id| snap.devices.iter().find(|d| &d.id == id))
+            .cloned()
+    };
+    let last_fail = state.last_failure.lock().await.clone();
+    Ok(diagnostics::run_full_diagnostics(pref, selected_dev, last_fail).await)
+}
+
+#[tauri::command]
+async fn classify_error(raw_error: String) -> Result<TroubleshootHint, String> {
+    Ok(classify_cast_failure(&raw_error))
+}
+
+#[tauri::command]
+async fn export_diagnostic_bundle(state: State<'_, BackendState>) -> Result<String, String> {
+    let report = run_cast_diagnostics(state).await?;
+    diagnostics::export_diagnostic_report(&report)
+}
+
+#[tauri::command]
+async fn recover_system_audio(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+) -> Result<String, String> {
+    let msg = tokio::task::spawn_blocking(heyosync_capture::force_recover_system_audio)
+        .await
+        .map_err(|e| format!("恢复声音任务失败: {e}"))??;
+    {
+        let mut snap = state.snapshot.lock().await;
+        snap.audio_healthy = true;
+    }
+    state.emit_snapshot(&app).await;
+    Ok(msg)
+}
+
+pub fn run() {
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            let _ = tray::show_or_recreate_main_window(app);
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .manage(BackendState::new())
+        .invoke_handler(tauri::generate_handler![
+            get_state_snapshot,
+            list_lan_nics,
+            list_capture_sources,
+            list_audio_endpoints,
+            set_preferred_lan_ip,
+            scan_devices,
+            add_manual_ip,
+            select_device,
+            set_preferences,
+            start_live_cast,
+            get_active_live,
+            toggle_privacy_mask,
+            rotate_web_token,
+            get_ffmpeg_capabilities,
+            push_local_media,
+            get_active_media,
+            control_media,
+            get_media_position,
+            stop_session,
+            cancel_pin_pairing,
+            check_and_fix_firewall,
+            recover_system_audio,
+            get_embedded_apk_info,
+            adb_deploy_tv,
+            adb_launch_tv,
+            prepare_ports,
+            run_cast_diagnostics,
+            classify_error,
+            export_diagnostic_bundle,
+        ])
+        .setup(|app| {
+            tray::setup_tray(app.handle())?;
+            if let Some(main_win) = app.get_webview_window(tray::MAIN_WINDOW_LABEL) {
+                tray::attach_destroy_on_close(&main_win);
+            }
+
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(1));
+                loop {
+                    interval.tick().await;
+                    let state = handle.state::<BackendState>();
+
+                    // 后台常驻响应电视遥控器在兼容转码模式下发来的左右键快进/后退请求（即使桌面窗口已销毁进托盘同样生效！）
+                    {
+                        let mut m_guard = state.active_media.lock().await;
+                        if let Some(session) = m_guard.as_mut() {
+                            if session.mode != MediaTranscodeMode::Direct {
+                                if let MediaTransport::HeyoSyncTv { ref client } = session.transport {
+                                    let delta = client.take_pending_seek_delta();
+                                    if delta != 0 {
+                                        let cur_rel = client
+                                            .latest_telemetry()
+                                            .await
+                                            .and_then(|t| t.get("position_ms").and_then(|v| v.as_u64()))
+                                            .unwrap_or(0)
+                                            / 1000;
+                                        let cur_total = session.base_offset_sec.saturating_add(cur_rel) as i64;
+                                        let max_dur = if session.probe.duration_sec > 0 {
+                                            session.probe.duration_sec as i64
+                                        } else {
+                                            i64::MAX
+                                        };
+                                        session.base_offset_sec =
+                                            (cur_total + delta).clamp(0, max_dur) as u64;
+                                        session.stream_rev = session.stream_rev.saturating_add(1);
+                                        let next_url = session.server.transcode_url(
+                                            &session.handle.video_token,
+                                            session.mode,
+                                            session.base_offset_sec,
+                                            session.audio_index,
+                                            session.stream_rev,
+                                        );
+                                        let _ = client
+                                            .push_direct_media(&next_url, None, &session.handle.title)
+                                            .await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let metrics = {
+                        let guard = state.active_live.lock().await;
+                        guard.as_ref().map(|live| live.current_metrics())
+                    };
+                    if let Some((fps, mbps, viewers, tv_rtt)) = metrics {
+                        let mut snap = state.snapshot.lock().await;
+                        snap.fps = Some(fps);
+                        snap.bitrate_mbps = Some(mbps);
+                        snap.web_viewers = viewers;
+                        snap.latency_ms = tv_rtt;
+                        if handle.get_webview_window(tray::MAIN_WINDOW_LABEL).is_some() {
+                            let _ = handle.emit("heyosync://state-patch", snap.clone());
+                        }
+                    }
+                }
+            });
+
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("构建 HeyoSync Tauri 运行时失败");
+
+    app.run(|_app_handle, event| {
+        if let RunEvent::ExitRequested { api, code, .. } = event {
+            if code.is_none() && !tray::ALLOW_APP_EXIT.load(Ordering::SeqCst) {
+                api.prevent_exit();
+            } else {
+                let _ = heyosync_capture::force_recover_system_audio();
+            }
+        }
+    });
+}

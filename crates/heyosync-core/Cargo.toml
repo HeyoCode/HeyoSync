@@ -1,0 +1,12 @@
+[package]
+name = "heyosync-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dirs = "6"
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

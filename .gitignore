@@ -1,0 +1,36 @@
+# Rust / Cargo
+/target/
+**/target/
+Cargo.lock
+
+# Node / pnpm / Frontend
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+.vite/
+
+# Tauri 内嵌构建产物与发版输出（由脚本自动生成）
+apps/desktop/src-tauri/resources/heyosync-tv.apk
+apps/desktop/src-tauri/gen/
+dist-release/
+.build-ffmpeg-audio/
+
+# Android / Gradle
+apps/tv-android/.gradle/
+apps/tv-android/build/
+apps/tv-android/app/build/
+apps/tv-android/local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# 本机密钥、诊断日志与 IDE 杂项
+*.pem
+*.key
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.taste-skill/

@@ -1,0 +1,94 @@
+//! 系统托盘与 WebView2 销毁/重建真轻量生命周期管理
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use tauri::{
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Manager, WebviewUrl, WebviewWindowBuilder,
+};
+
+pub const MAIN_WINDOW_LABEL: &str = "main";
+
+/// 标记是否由用户主动从托盘退出程序（区分仅关闭主窗口销毁 WebView2）
+pub static ALLOW_APP_EXIT: AtomicBool = AtomicBool::new(false);
+
+/// 打开已有主窗口，若窗口已被销毁释放则瞬时重建 WebView2 窗口
+pub fn show_or_recreate_main_window(app: &AppHandle) -> tauri::Result<()> {
+    if let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        return Ok(());
+    }
+
+    let win = WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::App("index.html".into()))
+        .title("HeyoSync")
+        .inner_size(800.0, 468.0)
+        .min_inner_size(680.0, 420.0)
+        .center()
+        .resizable(true)
+        .build()?;
+
+    attach_destroy_on_close(&win);
+    let _ = win.set_focus();
+    Ok(())
+}
+
+/// 绑定窗口关闭事件：销毁窗口彻底释放 WebView2 进程组，保持 Rust 后端托盘常驻
+pub fn attach_destroy_on_close(win: &tauri::WebviewWindow) {
+    let win_clone = win.clone();
+    win.on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            if !ALLOW_APP_EXIT.load(Ordering::SeqCst) {
+                api.prevent_close();
+                let _ = win_clone.destroy();
+            }
+        }
+    });
+}
+
+/// 初始化系统托盘与急救菜单
+pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let open_item = MenuItem::with_id(app, "open", "打开 HeyoSync 主窗口", true, None::<&str>)?;
+    let recover_item = MenuItem::with_id(app, "recover_audio", "一键恢复电脑默认声音", true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, "quit", "退出 HeyoSync", true, None::<&str>)?;
+
+    let menu = Menu::with_items(app, &[&open_item, &recover_item, &sep, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::with_id("heyosync-tray")
+        .tooltip("HeyoSync · 局域网投屏")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => {
+                let _ = show_or_recreate_main_window(app);
+            }
+            "recover_audio" => {
+                let _ = heyosync_capture::force_recover_system_audio();
+            }
+            "quit" => {
+                let _ = heyosync_capture::force_recover_system_audio();
+                ALLOW_APP_EXIT.store(true, Ordering::SeqCst);
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let _ = show_or_recreate_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+
+    builder.build(app)?;
+    Ok(())
+}

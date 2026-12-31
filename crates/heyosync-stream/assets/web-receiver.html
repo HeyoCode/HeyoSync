@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>HeyoSync 网页极速接收端</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{width:100%;height:100%;overflow:hidden;background:#07090d;color:#f8fafc;font-family:"Noto Sans SC","Microsoft YaHei UI",system-ui,sans-serif}
+  #stage{position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:#000}
+  video{width:100%;height:100%;object-fit:contain;background:#000}
+  #gate{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:22px;background:radial-gradient(circle at 50% 35%,rgba(56,189,248,.16),#07090d 72%);z-index:10;padding:24px;text-align:center}
+  .badge{display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:999px;background:rgba(255,255,255,.08);font-size:14px;color:#cbd5e1}
+  .dot{width:8px;height:8px;border-radius:50%;background:#34d399;box-shadow:0 0 12px #34d399}
+  h1{font-size:clamp(22px,3.2vw,36px);font-weight:600;letter-spacing:-.02em}
+  p{font-size:15px;color:#94a3b8;max-width:520px;line-height:1.55}
+  #playBtn{height:58px;padding:0 36px;border:0;border-radius:999px;background:#0071e3;color:#fff;font-size:18px;font-weight:600;cursor:pointer;box-shadow:0 16px 40px -10px rgba(0,113,227,.75);transition:transform .16s ease,background .16s ease}
+  #playBtn:hover,#playBtn:focus{transform:scale(1.04);background:#1b86f2;outline:3px solid #38bdf8;outline-offset:4px}
+  #hud{position:fixed;top:16px;right:18px;z-index:5;padding:6px 12px;border-radius:999px;background:rgba(15,23,42,.68);backdrop-filter:blur(8px);font-size:12.5px;color:#cbd5e1;display:none;align-items:center;gap:8px}
+  .err{color:#fca5a5}
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="v" playsinline autoplay></video>
+  <div id="hud"><span class="dot"></span><span id="hudText">实时接收中</span></div>
+  <div id="gate">
+    <div class="badge"><span class="dot"></span>HeyoSync 局域网免装接收端</div>
+    <h1>画面已就绪，点击开始有声全屏观看</h1>
+    <p id="statusMsg">按电视遥控器「确认键」或点击下方按钮，自动解锁声音并低延迟追帧播放。</p>
+    <button id="playBtn" type="button" autofocus>按确认键全屏开始播放</button>
+  </div>
+</div>
+<script>
+(function(){
+  const video = document.getElementById('v');
+  const gate = document.getElementById('gate');
+  const playBtn = document.getElementById('playBtn');
+  const statusMsg = document.getElementById('statusMsg');
+  const hud = document.getElementById('hud');
+  const hudText = document.getElementById('hudText');
+
+  const token = location.pathname.split('/').filter(Boolean).pop() || '';
+  const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const wsUrl = wsProto + '//' + location.host + '/ws/' + encodeURIComponent(token);
+
+  if (typeof MediaSource === 'undefined') {
+    statusMsg.className = 'err';
+    statusMsg.textContent = '当前电视内置浏览器不支持 MSE 低延迟解码，建议在电脑端点击闪电图标通过 ADB 安装 HeyoSync TV 原生接收端。';
+    playBtn.style.display = 'none';
+    return;
+  }
+
+  let ws = null, ms = null, sb = null, queue = [], started = false, mimeStr = '';
+
+  function flushQueue() {
+    if (!sb || sb.updating || queue.length === 0) return;
+    if (ms && ms.readyState !== 'open') return;
+    const chunk = queue.shift();
+    try {
+      sb.appendBuffer(chunk);
+    } catch (e) {
+      // 缓冲区满时清理历史片段防内存溢出
+      if (sb.buffered.length > 0 && !sb.updating) {
+        const start = sb.buffered.start(0);
+        const end = Math.max(start, video.currentTime - 1.5);
+        if (end > start) {
+          try { sb.remove(start, end); } catch (_) {}
+        }
+      }
+      queue.unshift(chunk);
+    }
+  }
+
+  function catchUpLatency() {
+    if (!video || !sb || sb.buffered.length === 0) return;
+    const end = sb.buffered.end(sb.buffered.length - 1);
+    const lag = end - video.currentTime;
+    if (lag > 0.50) {
+      video.currentTime = Math.max(0, end - 0.12);
+    }
+    hudText.textContent = '局域网直连 · 缓冲 ' + Math.round(Math.max(0, lag) * 1000) + ' ms';
+  }
+
+  function setupMediaSource(codecMime) {
+    mimeStr = codecMime;
+    if (!MediaSource.isTypeSupported(codecMime)) {
+      statusMsg.className = 'err';
+      statusMsg.textContent = '浏览器不支持流格式：' + codecMime;
+      return;
+    }
+    ms = new MediaSource();
+    video.src = URL.createObjectURL(ms);
+    ms.addEventListener('sourceopen', function() {
+      try {
+        sb = ms.addSourceBuffer(codecMime);
+        sb.mode = 'segments';
+        sb.addEventListener('updateend', function() {
+          catchUpLatency();
+          flushQueue();
+        });
+        flushQueue();
+      } catch (e) {
+        statusMsg.className = 'err';
+        statusMsg.textContent = '初始化解码缓冲区失败：' + e.message;
+      }
+    });
+  }
+
+  function connect() {
+    if (started) return;
+    started = true;
+    playBtn.disabled = true;
+    playBtn.textContent = '正在建立低延迟连接…';
+
+    if (document.documentElement.requestFullscreen) {
+      document.documentElement.requestFullscreen().catch(function(){});
+    }
+
+    ws = new WebSocket(wsUrl);
+    ws.binaryType = 'arraybuffer';
+
+    ws.onmessage = function(ev) {
+      if (typeof ev.data === 'string') {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'codec' && msg.mime) {
+            setupMediaSource(msg.mime);
+          } else if (msg.type === 'stopped') {
+            gate.style.display = 'flex';
+            statusMsg.textContent = '电脑端已停止本次投屏，链接已自动失效。';
+            playBtn.style.display = 'none';
+          }
+        } catch (_) {}
+        return;
+      }
+      // 收到二进制 fMP4 分片
+      if (queue.length > 25) queue.splice(0, queue.length - 10);
+      queue.push(new Uint8Array(ev.data));
+      flushQueue();
+      if (gate.style.display !== 'none') {
+        gate.style.display = 'none';
+        hud.style.display = 'inline-flex';
+        video.muted = false;
+        video.play().catch(function() {
+          video.muted = true;
+          video.play().catch(function(){});
+        });
+      }
+    };
+
+    ws.onclose = function() {
+      hud.style.display = 'none';
+      gate.style.display = 'flex';
+      statusMsg.textContent = '与电脑的连接已断开（可能已停止投屏或网络波动）。';
+      playBtn.style.display = 'none';
+    };
+  }
+
+  playBtn.addEventListener('click', connect);
+  document.addEventListener('keydown', function(e) {
+    if ((e.key === 'Enter' || e.key === ' ') && !started) {
+      e.preventDefault();
+      connect();
+    }
+  });
+})();
+</script>
+</body>
+</html>

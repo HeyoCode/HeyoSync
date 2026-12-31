@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HeyoSync · 三版现代前端方案对比选型台</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; height: 100%; overflow: hidden;
+      font-family: "Inter", "Noto Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+      background: #0d0f12; color: #f3f4f6;
+      display: flex; flex-direction: column;
+    }
+    .switcher {
+      height: 54px; padding: 0 18px; flex-shrink: 0;
+      background: #121418; border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      display: flex; align-items: center; justify-content: space-between; gap: 14px;
+    }
+    .title { font-size: 13.5px; font-weight: 600; color: #e5e7eb; white-space: nowrap; }
+    .pills {
+      display: inline-flex; padding: 4px; border-radius: 12px;
+      background: #1c2026; gap: 4px;
+    }
+    .pill {
+      height: 32px; padding: 0 14px; border-radius: 9px; border: 0;
+      background: transparent; color: #9ca3af; font-family: inherit;
+      font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap;
+      transition: background 160ms ease, color 160ms ease;
+    }
+    .pill:hover { color: #f9fafb; }
+    .pill.active { background: #f9fafb; color: #111317; font-weight: 600; }
+    .meta {
+      display: flex; align-items: center; gap: 12px; font-size: 12px; color: #9ca3af;
+    }
+    .open-link {
+      color: #38bdf8; text-decoration: none; font-weight: 500; white-space: nowrap;
+    }
+    .open-link:hover { text-decoration: underline; }
+    .frame {
+      flex: 1; width: 100%; border: 0; background: #0d0f12;
+    }
+    @media (max-width: 820px) {
+      .switcher { height: auto; padding: 10px 12px; flex-wrap: wrap; }
+      .meta { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <header class="switcher">
+    <div class="title">HeyoSync 现代 UI 三版对比</div>
+    <nav class="pills" role="tablist" aria-label="切换三套视觉方案">
+      <button class="pill active" data-src="v1-spatial.html" data-note="极简空灵 · 顶部灵动电视胶囊 + 3 大视觉磁贴 + 聚光灯 3 步引导" type="button">方案一：灵动空间</button>
+      <button class="pill" data-src="v2-cinema.html" data-note="暗影视听 · 左侧 78px 品牌窄轨 + 大画幅视窗 + 磁吸按钮与暗幕动效" type="button">方案二：暗影影院</button>
+      <button class="pill" data-src="v3-bento.html" data-note="效率 Bento · 滑动电视胶囊条 + 模块化拼图砖，一屏直达全部能力" type="button">方案三：Bento 流体砖</button>
+    </nav>
+    <div class="meta">
+      <span id="noteText">极简空灵 · 顶部灵动电视胶囊 + 3 大视觉磁贴 + 聚光灯 3 步引导</span>
+      <a class="open-link" id="openAlone" href="v1-spatial.html" target="_blank">单独打开 ↗</a>
+    </div>
+  </header>
+
+  <iframe class="frame" id="previewFrame" src="v1-spatial.html" title="HeyoSync UI 方案预览"></iframe>
+
+  <script>
+    const pills = Array.from(document.querySelectorAll('.pill'));
+    const frame = document.getElementById('previewFrame');
+    const note = document.getElementById('noteText');
+    const link = document.getElementById('openAlone');
+
+    pills.forEach(p => p.addEventListener('click', () => {
+      pills.forEach(x => x.classList.remove('active'));
+      p.classList.add('active');
+      frame.src = p.dataset.src;
+      note.textContent = p.dataset.note;
+      link.href = p.dataset.src;
+    }));
+  </script>
+</body>
+</html>

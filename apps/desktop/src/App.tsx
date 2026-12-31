@@ -1,0 +1,912 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { AdbModal } from './components/AdbModal';
+import { DiagnosticsModal } from './components/DiagnosticsModal';
+import { FirewallBanner } from './components/FirewallBanner';
+import { SpotlightTour } from './components/SpotlightTour';
+import { TooltipProvider } from './components/TooltipProvider';
+import { TvPill } from './components/TvPill';
+import { CinemaView } from './views/CinemaView';
+import { HomeStage, type ViewName } from './views/HomeStage';
+import { LiveStageView } from './views/LiveStageView';
+import { ScreenView } from './views/ScreenView';
+import { WebView } from './views/WebView';
+import {
+  api,
+  DEFAULT_SNAPSHOT,
+  isTauriRuntime,
+  type AppStateSnapshot,
+  type AudioRouteMode,
+  type CaptureSourceInfo,
+  type LiveSessionDto,
+  type LiveTransportMode,
+  type LocalInterface,
+  type MediaSessionDto,
+  type MediaTranscodeMode,
+  type QualityPreset,
+} from './types/ipc';
+
+const VIDEO_EXT_RE = /\.(mp4|mkv|mov|avi|ts|m2ts|webm|flv|wmv|m4v)$/i;
+const AUDIO_CYCLE: AudioRouteMode[] = ['tv-only', 'both', 'pc-only'];
+
+export function App() {
+  const windowRef = useRef<HTMLDivElement>(null);
+  const [snapshot, setSnapshot] = useState<AppStateSnapshot>(DEFAULT_SNAPSHOT);
+  const [view, setView] = useState<ViewName>('home');
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    const saved = localStorage.getItem('heyosync.theme');
+    return saved === 'dark' ? 'dark' : 'light';
+  });
+  const [scanning, setScanning] = useState(false);
+  const [fixingFw, setFixingFw] = useState(false);
+  const [adbOpen, setAdbOpen] = useState(false);
+  const [diagOpen, setDiagOpen] = useState(false);
+  const [diagRefreshTick, setDiagRefreshTick] = useState(0);
+  const [tourOpen, setTourOpen] = useState(false);
+
+  // Phase 1：本地影片直推态
+  const [activeMedia, setActiveMedia] = useState<MediaSessionDto | null>(null);
+  const [pushing, setPushing] = useState(false);
+  const [dragHover, setDragHover] = useState(false);
+
+  // Phase 2：实时画面投屏与网页极速端态
+  const [sources, setSources] = useState<CaptureSourceInfo[]>([]);
+  const [loadingSources, setLoadingSources] = useState(false);
+  const [liveSession, setLiveSession] = useState<LiveSessionDto | null>(null);
+  const [startingLive, setStartingLive] = useState(false);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+
+  // 首次陌生电脑 4 位 PIN 信任确认（支持输码校验、输错原地重输、或遥控器按允许自动直通）
+  const [pinPrompt, setPinPrompt] = useState<{
+    retry: (pin: string) => Promise<void>;
+  } | null>(null);
+  const [pinInput, setPinInput] = useState('');
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [pinVerifying, setPinVerifying] = useState(false);
+
+  // 网卡与轻提示
+  const [nics, setNics] = useState<LocalInterface[]>([]);
+  const [nicOpen, setNicOpen] = useState(false);
+  const [toast, setToast] = useState<{ msg: string; err: boolean } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const clearToastTimer = useCallback(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleToastDismiss = useCallback(
+    (ms: number) => {
+      clearToastTimer();
+      toastTimerRef.current = window.setTimeout(() => {
+        toastTimerRef.current = null;
+        setToast(null);
+      }, ms);
+    },
+    [clearToastTimer],
+  );
+
+  const showToast = useCallback(
+    (msg: string, err = false) => {
+      setToast({ msg, err });
+      // 带「排查」按钮的错误提示停留 10 秒，避免用户来不及点击就自动消失
+      scheduleToastDismiss(err ? 10000 : 3600);
+    },
+    [scheduleToastDismiss],
+  );
+
+  useEffect(() => () => clearToastTimer(), [clearToastTimer]);
+
+  const closeAdb = useCallback(() => setAdbOpen(false), []);
+  const closeDiag = useCallback(() => setDiagOpen(false), []);
+  const closeTour = useCallback(() => setTourOpen(false), []);
+
+  // 监听电视遥控器直接按「允许并永久信任」或拒绝/超时事件
+  useEffect(() => {
+    if (!pinPrompt || !isTauriRuntime()) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    api
+      .onPinApproved((payload) => {
+        if (disposed) return;
+        if (payload.approved) {
+          const action = pinPrompt.retry;
+          setPinPrompt(null);
+          setPinError(null);
+          setPinVerifying(false);
+          void action('__REMOTE_APPROVED__');
+        } else {
+          setPinPrompt(null);
+          setPinError(null);
+          setPinVerifying(false);
+          showToast(payload.message || '电视端未同意配对', true);
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, [pinPrompt, showToast]);
+
+  const handleCancelPin = useCallback(() => {
+    setPinPrompt(null);
+    setPinError(null);
+    setPinVerifying(false);
+    if (isTauriRuntime()) {
+      void api.cancelPinPairing().catch(() => {});
+    }
+  }, []);
+
+  const handleSubmitPin = useCallback(async () => {
+    if (!pinPrompt || pinInput.length !== 4 || pinVerifying) return;
+    const action = pinPrompt.retry;
+    const code = pinInput;
+    setPinVerifying(true);
+    setPinError(null);
+    setPinPrompt(null);
+    try {
+      await action(code);
+    } finally {
+      setPinVerifying(false);
+    }
+  }, [pinPrompt, pinInput, pinVerifying]);
+
+  const openDiagnostics = useCallback(() => {
+    clearToastTimer();
+    setToast(null);
+    setDiagOpen(true);
+    setDiagRefreshTick((n) => n + 1);
+  }, [clearToastTimer]);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    localStorage.setItem('heyosync.theme', theme);
+  }, [theme]);
+
+  const selectedDevice = useMemo(
+    () => snapshot.devices.find((d) => d.id === snapshot.selectedDeviceId) ?? null,
+    [snapshot.devices, snapshot.selectedDeviceId],
+  );
+
+  const refreshSources = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    setLoadingSources(true);
+    try {
+      const list = await api.listCaptureSources();
+      setSources(list);
+    } catch (err) {
+      showToast(`枚举窗口失败：${String(err)}`, true);
+    } finally {
+      setLoadingSources(false);
+    }
+  }, [showToast]);
+
+  const handleScan = useCallback(async () => {
+    if (!isTauriRuntime()) {
+      showToast('浏览器预览模式未连接本地引擎');
+      return;
+    }
+    setScanning(true);
+    try {
+      const list = await api.scanDevices();
+      showToast(list.length > 0 ? `发现 ${list.length} 台局域网设备` : '未发现设备，可手动添加电视 IP');
+    } catch (err) {
+      showToast(`扫描失败：${String(err)}`, true);
+    } finally {
+      setScanning(false);
+    }
+  }, [showToast]);
+
+  // 启动时瞬时水合 Rust 后端状态快照（托盘销毁重开后自动回到活跃影片或实时舞台）
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    let unlistenPatch: (() => void) | null = null;
+    let unlistenPreview: (() => void) | null = null;
+
+    (async () => {
+      try {
+        const [snap, media, live] = await Promise.all([
+          api.getStateSnapshot(),
+          api.getActiveMedia().catch(() => null),
+          api.getActiveLive().catch(() => null),
+        ]);
+        if (disposed) return;
+        setSnapshot(snap);
+        if (media) {
+          setActiveMedia(media);
+          if (snap.castMode === 'media-direct') setView('cinema');
+        }
+        if (live) {
+          setLiveSession(live);
+          if (snap.castMode === 'screen-live') setView('live');
+          else if (snap.castMode === 'web-receiver') setView('web');
+        }
+
+        unlistenPatch = await api.onStatePatch((next) => {
+          if (disposed) return;
+          setSnapshot(next);
+          if (next.castMode === 'idle') {
+            setActiveMedia(null);
+            setLiveSession(null);
+            setPreviewUrl(null);
+          } else if (next.audioRouteDetail) {
+            setLiveSession((cur) =>
+              cur ? { ...cur, audioStrategy: next.audioRouteDetail ?? cur.audioStrategy } : cur,
+            );
+          }
+        });
+
+        unlistenPreview = await api.onLivePreview((dataUrl) => {
+          if (!disposed) setPreviewUrl(dataUrl);
+        });
+
+        if (snap.devices.length === 0) {
+          setScanning(true);
+          try {
+            await api.scanDevices();
+          } finally {
+            if (!disposed) setScanning(false);
+          }
+        }
+      } catch (err) {
+        if (!disposed) showToast(`初始化状态失败：${String(err)}`, true);
+      }
+    })();
+
+    return () => {
+      disposed = true;
+      if (unlistenPatch) unlistenPatch();
+      if (unlistenPreview) unlistenPreview();
+    };
+  }, [showToast]);
+
+  // 切入「投画面」视图时自动刷新本机显示器与活跃窗口列表
+  useEffect(() => {
+    if (view === 'screen') {
+      void refreshSources();
+    }
+  }, [view, refreshSources]);
+
+  const handlePushFile = useCallback(
+    async (
+      videoPath: string,
+      subtitlePath?: string | null,
+      pin?: string | null,
+      transcodeMode: MediaTranscodeMode = 'direct',
+      startSec = 0,
+      audioIndex = 0,
+    ) => {
+      if (!selectedDevice) {
+        showToast('请先在顶部选择一台局域网电视', true);
+        return;
+      }
+      setPushing(true);
+      try {
+        const dto = await api.pushLocalMedia(
+          selectedDevice.id,
+          videoPath,
+          subtitlePath,
+          pin,
+          transcodeMode,
+          startSec,
+          audioIndex,
+        );
+        setActiveMedia(dto);
+        setLiveSession(null);
+        setView('cinema');
+        showToast(
+          `已开始推送（${dto.encoderLabel}）：${dto.title}`,
+        );
+      } catch (err) {
+        const msg = String(err);
+        if (msg.includes('PIN_REQUIRED')) {
+          setPinInput('');
+          setPinError(null);
+          setPinPrompt({
+            retry: async (code) => {
+              await handlePushFile(videoPath, subtitlePath, code, transcodeMode, startSec, audioIndex);
+            },
+          });
+        } else if (msg.includes('PIN_WRONG:')) {
+          const detail = msg.split('PIN_WRONG:').slice(1).join('PIN_WRONG:').trim();
+          setPinInput('');
+          setPinError(detail || '配对码错误，请核对电视屏幕上的 4 位数字');
+          setPinPrompt({
+            retry: async (code) => {
+              await handlePushFile(videoPath, subtitlePath, code, transcodeMode, startSec, audioIndex);
+            },
+          });
+        } else {
+          showToast(msg, true);
+        }
+      } finally {
+        setPushing(false);
+      }
+    },
+    [selectedDevice, showToast],
+  );
+
+  // 监听 Tauri 原生窗口文件拖拽
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlistenDrop: (() => void) | null = null;
+    getCurrentWebview()
+      .onDragDropEvent((event) => {
+        const t = event.payload.type;
+        if (t === 'enter' || t === 'over') {
+          setDragHover(true);
+        } else if (t === 'leave') {
+          setDragHover(false);
+        } else if (t === 'drop') {
+          setDragHover(false);
+          const video = event.payload.paths.find((p) => VIDEO_EXT_RE.test(p));
+          if (video) {
+            setView('cinema');
+            void handlePushFile(video);
+          } else if (event.payload.paths.length > 0) {
+            showToast('仅支持拖入视频文件（MP4 / MKV / MOV / TS 等）', true);
+          }
+        }
+      })
+      .then((fn) => {
+        unlistenDrop = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      if (unlistenDrop) unlistenDrop();
+    };
+  }, [handlePushFile, showToast]);
+
+  const handleStartLive = async (
+    sourceId: string,
+    transport: LiveTransportMode,
+    gotoView: ViewName = 'live',
+    pin?: string | null,
+  ) => {
+    if (!isTauriRuntime()) {
+      showToast('请在桌面端应用内启动实时捕获与硬件编码', true);
+      return;
+    }
+    setStartingLive(true);
+    setPreviewUrl(null);
+    try {
+      const dto = await api.startLiveCast({
+        sourceId,
+        transport,
+        deviceId: selectedDevice?.id ?? null,
+        pseudoContentLength: true,
+        pin: pin ?? null,
+      });
+      setLiveSession(dto);
+      setActiveMedia(null);
+      setView(gotoView);
+      showToast(
+        `${dto.tvConnectedName ? `已直连 ${dto.tvConnectedName}` : dto.isHardware ? '硬件编码已就绪' : '编码已就绪'} · ${dto.audioStrategy}`,
+      );
+    } catch (err) {
+      const msg = String(err);
+      if (msg.includes('PIN_REQUIRED')) {
+        setPinInput('');
+        setPinError(null);
+        setPinPrompt({
+          retry: async (code) => {
+            await handleStartLive(sourceId, transport, gotoView, code);
+          },
+        });
+      } else if (msg.includes('PIN_WRONG:')) {
+        const detail = msg.split('PIN_WRONG:').slice(1).join('PIN_WRONG:').trim();
+        setPinInput('');
+        setPinError(detail || '配对码错误，请核对电视屏幕上的 4 位数字');
+        setPinPrompt({
+          retry: async (code) => {
+            await handleStartLive(sourceId, transport, gotoView, code);
+          },
+        });
+      } else {
+        showToast(msg, true);
+      }
+    } finally {
+      setStartingLive(false);
+    }
+  };
+
+  const handleToggleMask = async () => {
+    try {
+      const next = await api.togglePrivacyMask(!snapshot.privacyMasked);
+      showToast(next ? '已开启电视黑屏遮罩并静音' : '已恢复实时画面');
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  };
+
+  const handleCycleAudio = async () => {
+    const idx = AUDIO_CYCLE.indexOf(snapshot.audioMode);
+    const next = AUDIO_CYCLE[(idx + 1) % AUDIO_CYCLE.length];
+    try {
+      await api.setPreferences({ audioMode: next });
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  };
+
+  const handleRotateWebToken = async () => {
+    try {
+      const updated = await api.rotateWebToken();
+      setLiveSession(updated);
+      showToast('已生成全新一次性观看短码，旧链接立即失效');
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  };
+
+  const handleSelectDevice = async (deviceId: string) => {
+    try {
+      await api.selectDevice(deviceId);
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  };
+
+  const handleAddManualIp = async (ip: string): Promise<boolean> => {
+    try {
+      const dev = await api.addManualIp(ip);
+      showToast(`已添加 ${dev.name} (${dev.ip})`);
+      return true;
+    } catch (err) {
+      showToast(String(err), true);
+      return false;
+    }
+  };
+
+  const handleStopSession = async () => {
+    try {
+      await api.stopSession();
+      setActiveMedia(null);
+      setLiveSession(null);
+      setPreviewUrl(null);
+      setView('home');
+      showToast('已停止投屏，本地链接已吊销并还原系统声音');
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  };
+
+  const handleFixFirewall = async () => {
+    setFixingFw(true);
+    try {
+      const st = await api.checkAndFixFirewall(true);
+      showToast(st.message, !st.allowed);
+    } catch (err) {
+      showToast(String(err), true);
+    } finally {
+      setFixingFw(false);
+    }
+  };
+
+  const handleChangePrefs = async (prefs: {
+    audioMode?: AudioRouteMode;
+    isolateAppAudio?: boolean;
+    quality?: QualityPreset;
+  }) => {
+    if (!isTauriRuntime()) {
+      setSnapshot((s) => ({ ...s, ...prefs }));
+      return;
+    }
+    try {
+      await api.setPreferences(prefs);
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  };
+
+  const handleToggleNicMenu = async () => {
+    if (nicOpen) {
+      setNicOpen(false);
+      return;
+    }
+    if (isTauriRuntime()) {
+      try {
+        const list = await api.listLanNics();
+        setNics(list);
+      } catch {
+        setNics([]);
+      }
+    }
+    setNicOpen(true);
+  };
+
+  const handleChooseNic = async (ip: string | null) => {
+    setNicOpen(false);
+    try {
+      const chosen = await api.setPreferredLanIp(ip);
+      showToast(chosen ? `已切换局域网网卡：${chosen}` : '已恢复自动优选物理网卡');
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  };
+
+  const handleAudioRescue = async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const msg = await api.recoverSystemAudio();
+      showToast(msg);
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  };
+
+  const handleDiagQuickAction = async (action: string) => {
+    switch (action) {
+      case 'fix_firewall':
+        await handleFixFirewall();
+        break;
+      case 'retry_scan':
+        await handleScan();
+        break;
+      case 'recover_audio':
+        await handleAudioRescue();
+        break;
+      case 'switch_nic':
+        await handleChooseNic(null);
+        break;
+      case 'open_adb':
+        setDiagOpen(false);
+        setAdbOpen(true);
+        break;
+      case 'fallback_web':
+        setDiagOpen(false);
+        setView('web');
+        break;
+      default:
+        break;
+    }
+  };
+
+  const isLive = snapshot.castMode !== 'idle';
+
+  return (
+    <div className="app-host">
+      <div className="window" ref={windowRef}>
+        {/* 顶栏 */}
+        <header className="topbar">
+          <div className="brand">
+            <span className="brand-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                <rect x="2.5" y="4" width="19" height="13" rx="3" />
+                <path d="M8.5 20.5h7M12 17v3.5" strokeLinecap="round" />
+              </svg>
+            </span>
+            <span>HeyoSync</span>
+          </div>
+
+          <TvPill
+            devices={snapshot.devices}
+            selectedDevice={selectedDevice}
+            isLive={isLive}
+            scanning={scanning}
+            onSelect={(id) => void handleSelectDevice(id)}
+            onScan={() => void handleScan()}
+            onAddManualIp={handleAddManualIp}
+          />
+
+          <div className="topbar-right">
+            <button
+              type="button"
+              className="circle-btn"
+              onClick={openDiagnostics}
+              aria-label="投屏排查与端口自检"
+              data-tip="投屏排查与端口自检 · 检测端口占用进程、网卡、防火墙与电视连通性"
+            >
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                <path d="M12 3l7 3v5c0 5-3.2 8.7-7 10-3.8-1.3-7-5-7-10V6l7-3Z" strokeLinejoin="round" />
+                <path d="M9 12l2 2 4-4" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </button>
+            <button
+              id="adbBtn"
+              type="button"
+              className="circle-btn"
+              onClick={() => setAdbOpen(true)}
+              aria-label="ADB 远程装端"
+              data-tip="ADB 远程安装电视端 · 5555 与 Android 11+ 配对码"
+            >
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                <path d="M13 2L4.5 13.5H12L11 22l8.5-11.5H12L13 2Z" strokeLinejoin="round" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="circle-btn highlight"
+              onClick={() => {
+                setView('home');
+                setTourOpen(true);
+              }}
+              aria-label="交互引导"
+              data-tip="30 秒交互引导 · 快速上手"
+            >
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <circle cx="12" cy="12" r="9.5" />
+                <path d="M9.6 9.3a2.6 2.6 0 0 1 5 .9c0 1.8-2.6 2.2-2.6 3.8M12 17.5h.01" strokeLinecap="round" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="circle-btn"
+              onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+              aria-label="切换深浅色"
+              data-tip="切换深浅色外观"
+            >
+              {theme === 'light' ? (
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                  <path d="M20 14.5A8 8 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z" strokeLinejoin="round" />
+                </svg>
+              ) : (
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                  <circle cx="12" cy="12" r="4.5" />
+                  <path
+                    d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"
+                    strokeLinecap="round"
+                  />
+                </svg>
+              )}
+            </button>
+          </div>
+        </header>
+
+        <FirewallBanner
+          visible={!snapshot.firewallAllowed}
+          fixing={fixingFw}
+          onFix={() => void handleFixFirewall()}
+        />
+
+        <div className={`signal-beam${isLive ? ' active' : ''}`} />
+
+        {/* 中央大舞台 */}
+        <main className="stage">
+          {view === 'home' && (
+            <HomeStage
+              castMode={snapshot.castMode}
+              activeTitle={liveSession?.sourceTitle ?? activeMedia?.title ?? null}
+              webViewers={snapshot.webViewers}
+              onOpenView={setView}
+            />
+          )}
+
+          {view === 'screen' && (
+            <ScreenView
+              sources={sources}
+              loadingSources={loadingSources}
+              selectedDevice={selectedDevice}
+              audioMode={snapshot.audioMode}
+              isolateAppAudio={snapshot.isolateAppAudio}
+              quality={snapshot.quality}
+              starting={startingLive}
+              onBack={() => setView(liveSession ? 'live' : 'home')}
+              onRefreshSources={() => void refreshSources()}
+              onChangePrefs={(p) => void handleChangePrefs(p)}
+              onStartLive={(id, transport) => handleStartLive(id, transport, 'live')}
+            />
+          )}
+
+          {view === 'live' && liveSession && (
+            <LiveStageView
+              session={liveSession}
+              previewUrl={previewUrl}
+              privacyMasked={snapshot.privacyMasked}
+              audioMode={snapshot.audioMode}
+              latencyMs={snapshot.latencyMs}
+              fps={snapshot.fps}
+              bitrateMbps={snapshot.bitrateMbps}
+              webViewers={snapshot.webViewers}
+              onToggleMask={() => void handleToggleMask()}
+              onCycleAudio={() => void handleCycleAudio()}
+              onOpenWebCode={() => setView('web')}
+              onChangeSource={() => setView('screen')}
+              onOpenAdb={() => setAdbOpen(true)}
+              onStop={() => void handleStopSession()}
+            />
+          )}
+
+          {view === 'cinema' && (
+            <CinemaView
+              selectedDevice={selectedDevice}
+              activeMedia={activeMedia}
+              dragHover={dragHover}
+              pushing={pushing}
+              onBack={() => setView('home')}
+              onPushFile={handlePushFile}
+              onStopMedia={handleStopSession}
+              onOpenAdb={() => setAdbOpen(true)}
+              onToast={showToast}
+            />
+          )}
+
+          {view === 'web' && (
+            <WebView
+              hostLanIp={snapshot.hostLanIp}
+              liveSession={liveSession}
+              webViewers={snapshot.webViewers}
+              starting={startingLive}
+              onBack={() => setView(liveSession ? 'live' : 'home')}
+              onStartQuickWeb={() => handleStartLive('primary', 'web', 'web')}
+              onRotateToken={handleRotateWebToken}
+              onOpenLiveStage={() => setView('live')}
+              onStopLive={handleStopSession}
+              onToast={showToast}
+            />
+          )}
+
+          {/* 极简底部单行状态条 */}
+          <footer className="status-footer">
+            <button
+              type="button"
+              className="footer-pill num"
+              onClick={() => void handleToggleNicMenu()}
+              data-tip="点击切换本机物理局域网网卡（已自动过滤 WSL / VPN 虚拟网卡）"
+            >
+              <span className={`pulse-dot${snapshot.hostLanIp ? '' : ' warn'}`} />
+              <span>
+                {snapshot.hostLanIp ? `本机 ${snapshot.hostLanIp}` : '未检测到物理局域网网卡'}
+                {snapshot.encoderName ? ` · ${snapshot.encoderName}` : snapshot.firewallAllowed ? ' · 防火墙已放行' : ' · 待放行防火墙'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              className="footer-pill"
+              onClick={() => void handleAudioRescue()}
+              data-tip="异常退出时一键强制恢复电脑扬声器默认输出与取消静音"
+            >
+              {snapshot.audioHealthy ? '声音正常' : '恢复电脑声音'}
+            </button>
+
+            {nicOpen && (
+              <div className="nic-popover" role="dialog" aria-label="切换物理局域网网卡">
+                <div className="tv-pop-head">
+                  <span>选择本机局域网网卡</span>
+                  <button
+                    type="button"
+                    onClick={() => void handleChooseNic(null)}
+                    style={{ color: 'var(--accent)', fontWeight: 600 }}
+                  >
+                    自动
+                  </button>
+                </div>
+                {nics.length === 0 ? (
+                  <div className="tv-pop-empty">未枚举到局域网 IPv4 网卡</div>
+                ) : (
+                  nics.map((n) => (
+                    <button
+                      key={`${n.name}-${n.ip}`}
+                      type="button"
+                      className={`tv-option${snapshot.hostLanIp === n.ip ? ' selected' : ''}`}
+                      onClick={() => void handleChooseNic(n.ip)}
+                    >
+                      <span style={{ minWidth: 0 }}>
+                        <div className="tv-opt-title">{n.name}</div>
+                        <div className="tv-opt-tag num">
+                          {n.ip} · {n.isVirtual ? '虚拟网卡' : n.isWiredHint ? '有线' : '无线/物理'}
+                        </div>
+                      </span>
+                      <span className={`pulse-dot ${n.isVirtual ? 'off' : 'idle'}`} />
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
+          </footer>
+        </main>
+
+        <AdbModal
+          open={adbOpen}
+          selectedDevice={selectedDevice}
+          onClose={closeAdb}
+          onToast={showToast}
+        />
+
+        <DiagnosticsModal
+          open={diagOpen}
+          refreshTick={diagRefreshTick}
+          onClose={closeDiag}
+          onQuickAction={handleDiagQuickAction}
+          onToast={showToast}
+        />
+
+        {pinPrompt && (
+          <div className="modal-mask" role="dialog" aria-label="输入电视 4 位信任配对码">
+            <div className="modal-card" style={{ width: 352 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <strong style={{ fontSize: 15.5 }}>首次连接信任校验</strong>
+                <button
+                  type="button"
+                  className="circle-btn"
+                  onClick={handleCancelPin}
+                  aria-label="关闭"
+                >
+                  ✕
+                </button>
+              </div>
+              <div style={{ fontSize: 12.5, color: 'var(--muted)', lineHeight: 1.5 }}>
+                电视屏幕已显示 4 位配对码：请在下方输入，或直接用遥控器点「允许并永久信任」（电脑将自动直通）。
+              </div>
+              <input
+                type="text"
+                className="mini-input num"
+                style={{ textAlign: 'center', fontSize: 20, letterSpacing: '0.28em', fontWeight: 600 }}
+                maxLength={4}
+                placeholder="0000"
+                value={pinInput}
+                onChange={(e) => {
+                  setPinInput(e.target.value.replace(/\D/g, '').slice(0, 4));
+                  if (pinError) setPinError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && pinInput.length === 4) {
+                    void handleSubmitPin();
+                  } else if (e.key === 'Escape') {
+                    handleCancelPin();
+                  }
+                }}
+                autoFocus
+              />
+              {pinError && (
+                <div style={{ fontSize: 12, color: 'var(--danger)', textAlign: 'center', marginTop: -4 }}>
+                  {pinError}
+                </div>
+              )}
+              <button
+                type="button"
+                className="cta-pill"
+                style={{ width: '100%', justifyContent: 'center' }}
+                disabled={pinInput.length !== 4 || pinVerifying}
+                onClick={() => void handleSubmitPin()}
+              >
+                {pinVerifying ? '正在校验…' : '验证并信任本机'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        <SpotlightTour
+          open={tourOpen}
+          windowRef={windowRef}
+          onClose={closeTour}
+        />
+
+        {toast && (
+          <div
+            className={`toast-pill${toast.err ? ' err' : ''}`}
+            role="status"
+            onMouseEnter={clearToastTimer}
+            onMouseLeave={() => scheduleToastDismiss(toast.err ? 4500 : 2200)}
+          >
+            <span className="toast-msg" title={toast.msg}>
+              {toast.msg}
+            </span>
+            {toast.err && (
+              <button
+                type="button"
+                className="toast-action"
+                onClick={openDiagnostics}
+              >
+                {diagOpen ? '刷新体检' : '排查'}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      <TooltipProvider />
+    </div>
+  );
+}
