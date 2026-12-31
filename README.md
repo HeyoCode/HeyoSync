@@ -13,6 +13,7 @@
 </p>
 
 <p>
+  <a href="https://github.com/HeyoCode/HeyoSync/releases/latest"><img src="https://img.shields.io/github/v/release/HeyoCode/HeyoSync?style=flat-square&label=Release&color=0071E3" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64)-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11" />
   <img src="https://img.shields.io/badge/Core-Rust%20%2B%20Tauri%20v2-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust + Tauri v2" />
   <img src="https://img.shields.io/badge/UI-React%2019%20%2B%20GSAP%203-61DAFB?style=flat-square&logo=react&logoColor=black" alt="React 19 + GSAP 3" />
@@ -23,6 +24,7 @@
 </p>
 
 <p>
+  <a href="#-立即下载"><strong>📦 立即下载</strong></a> •
   <a href="#-核心特性">核心特性</a> •
   <a href="#-对比-miracast">对比 Miracast</a> •
   <a href="#-系统架构与协议">系统架构</a> •
@@ -137,6 +139,18 @@ flowchart LR
 | **Android TV 接收端 APK**（`armeabi-v7a` + `arm64-v8a` + R8） | **`1.01 MB`**（硬性门禁 `≤ 14 MB`，`minSdk = 21`） |
 | **桌面前端静态产物**（React 19 + GSAP + 15 品牌离线 SVG 库） | **`~401 KB`**（硬性门禁 `< 500 KB`） |
 | **核心服务端口段**（占用自动毫秒级避让） | TV 控制/数据 `19840 / 19841` · 影片 `19850~19869` · 网页端 `19870~19889` · DLNA 实时流 `19890~19909` |
+
+---
+
+## 📦 立即下载
+
+前往 **[GitHub Releases 最新版本页面](https://github.com/HeyoCode/HeyoSync/releases/latest)**，或直接点击下方链接下载免安装绿色发行包：
+
+| 发行文件 | 体积 | 适用环境与说明 | 直接下载 |
+| :--- | :---: | :--- | :---: |
+| **Windows 绿色便携包（推荐）** | `3.60 MB` | Windows 10/11 (x64)，解压即用；已内嵌电视端 APK，支持电脑端 ADB 一键装端 | [**下载 Portable ZIP**](https://github.com/HeyoCode/HeyoSync/releases/latest/download/HeyoSync-v0.1.0-win-x64-portable.zip) |
+| **Android TV 独立接收端** | `1.01 MB` | Android 5.0+（`armeabi-v7a` + `arm64-v8a`），供未开启 ADB 时 U 盘手动安装 | [**下载 TV APK**](https://github.com/HeyoCode/HeyoSync/releases/latest/download/HeyoSync-TV-v0.1.0.apk) |
+| **SHA-256 校验清单** | `277 B` | 用于核验下载包完整性 | [**查看 SHA256SUMS.txt**](https://github.com/HeyoCode/HeyoSync/releases/latest/download/SHA256SUMS.txt) |
 
 ---
 
