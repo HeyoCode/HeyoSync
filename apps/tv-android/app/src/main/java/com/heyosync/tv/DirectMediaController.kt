@@ -93,7 +93,7 @@ class DirectMediaController(
             .setConnectTimeoutMs(18_000)
             .setReadTimeoutMs(28_000)
             .setAllowCrossProtocolRedirects(true)
-            .setUserAgent("HeyoSyncTV/0.1.3")
+            .setUserAgent("HeyoSyncTV/0.1.5")
 
         val exo = ExoPlayer.Builder(context, renderersFactory)
             .setLoadControl(loadControl)
@@ -171,7 +171,7 @@ class DirectMediaController(
             val subCfg = MediaItem.SubtitleConfiguration.Builder(Uri.parse(subUrl))
                 .setMimeType(mime)
                 .setLanguage("zh")
-                .setLabel("外挂字幕")
+                .setLabel(TvI18n.externalSubtitleLabel())
                 .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
                 .build()
             builder.setSubtitleConfigurations(listOf(subCfg))
@@ -210,23 +210,23 @@ class DirectMediaController(
         val lower = raw.lowercase()
         return when {
             lower.contains("oom") || lower.contains("outofmemory") ->
-                "电视内存不足，无法直接缓冲该超大原盘，请在电脑端切换「兼容转码」"
+                TvI18n.playerErrorOom()
             error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
                 error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
                 error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
                 error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ->
-                "电视硬件不支持该影片的高规格编码（如 4K 10-bit / 杜比视界 / 高码率），请在电脑端切换「兼容转码」"
+                TvI18n.playerErrorVideoUnsupported()
             isAudioDecoderError(error) ->
-                "电视不支持该影片音轨（如 TrueHD / DTS-HD），请在电脑端切换「仅转音频」或「兼容转码」"
+                TvI18n.playerErrorAudioUnsupported()
             error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
                 error.errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
                 error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ->
-                "局域网拉流超时或带宽不足（60GB 高码率原盘易超出百兆网口上限），请在电脑端切换「兼容转码」"
+                TvI18n.playerErrorNetwork()
             error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
                 error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ->
-                "电视播放器无法解析该封装格式，请在电脑端切换「兼容转码」"
+                TvI18n.playerErrorContainer()
             else ->
-                "电视端播放失败（${error.errorCodeName}），建议在电脑端切换「兼容转码」重试"
+                TvI18n.playerErrorGeneric(error.errorCodeName)
         }
     }
 

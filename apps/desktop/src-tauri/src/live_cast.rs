@@ -82,6 +82,12 @@ pub struct ActiveLiveSession {
     ts_muxer: Option<Arc<StdMutex<LiveTsMuxer>>>,
     start_instant: Instant,
     isolate_pid: Option<u32>,
+    app_lang: String,
+}
+
+fn append_lang_query(url: &str, lang: &str) -> String {
+    let base = url.split('?').next().unwrap_or(url);
+    format!("{base}?lang={lang}")
 }
 
 impl ActiveLiveSession {
@@ -96,6 +102,7 @@ impl ActiveLiveSession {
         tv_client: Option<Arc<TvStreamClient>>,
         dlna_target: Option<(String, bool)>,
         dlna_client: DlnaClient,
+        app_lang: String,
     ) -> Result<Self, String> {
         // 1. 先打开捕获源获取真实物理宽高（例如 2560x1440 2K 显示器或实际应用窗口大小）
         let mut capturer =
@@ -223,7 +230,8 @@ impl ActiveLiveSession {
         if let Some(ref vcfg) = initial_vcfg {
             web_server.update_video_config(vcfg.clone()).await;
         }
-        let web_url = web_server.receiver_url().await;
+        let raw_web_url = web_server.receiver_url().await;
+        let web_url = append_lang_query(&raw_web_url, &app_lang);
         let qr_svg = render_qr_svg(&web_url);
 
         // 若选择了 DLNA 实时 MPEG-TS 兜底通道，自动避让占用端口拉起 TS HTTP 流
@@ -495,6 +503,7 @@ impl ActiveLiveSession {
             ts_muxer,
             start_instant,
             isolate_pid,
+            app_lang,
         })
     }
 
@@ -503,6 +512,16 @@ impl ActiveLiveSession {
         self.force_idr_flag.store(true, Ordering::Relaxed);
         if let Some(ref tv) = self.tv_client {
             let _ = tv.set_privacy_mask(masked).await;
+        }
+    }
+
+    pub async fn set_language(&mut self, lang: &str) {
+        self.app_lang = lang.to_string();
+        let next_url = append_lang_query(&self.dto.web_url, lang);
+        self.dto.web_url = next_url.clone();
+        self.dto.qr_svg = render_qr_svg(&next_url);
+        if let Some(ref tv) = self.tv_client {
+            let _ = tv.set_language(lang).await;
         }
     }
 
@@ -535,7 +554,8 @@ impl ActiveLiveSession {
     }
 
     pub async fn rotate_web_token(&mut self) -> LiveSessionDto {
-        let new_url = self.web_server.rotate_token().await;
+        let new_raw = self.web_server.rotate_token().await;
+        let new_url = append_lang_query(&new_raw, &self.app_lang);
         self.dto.web_url = new_url.clone();
         self.dto.qr_svg = render_qr_svg(&new_url);
         self.dto.clone()

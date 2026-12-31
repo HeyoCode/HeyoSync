@@ -25,8 +25,8 @@
   <video id="v" playsinline autoplay></video>
   <div id="hud"><span class="dot"></span><span id="hudText">实时接收中</span></div>
   <div id="gate">
-    <div class="badge"><span class="dot"></span>HeyoSync 局域网免装接收端</div>
-    <h1>画面已就绪，点击开始有声全屏观看</h1>
+    <div class="badge"><span class="dot"></span><span id="badgeText">HeyoSync 局域网免装接收端</span></div>
+    <h1 id="gateTitle">画面已就绪，点击开始有声全屏观看</h1>
     <p id="statusMsg">按电视遥控器「确认键」或点击下方按钮，自动解锁声音并低延迟追帧播放。</p>
     <button id="playBtn" type="button" autofocus>按确认键全屏开始播放</button>
   </div>
@@ -39,6 +39,47 @@
   const statusMsg = document.getElementById('statusMsg');
   const hud = document.getElementById('hud');
   const hudText = document.getElementById('hudText');
+  const badgeText = document.getElementById('badgeText');
+  const gateTitle = document.getElementById('gateTitle');
+
+  const qsLang = new URLSearchParams(location.search).get('lang');
+  const isEn = qsLang ? qsLang.toLowerCase().startsWith('en') : !(navigator.language || '').toLowerCase().startsWith('zh');
+  const T = isEn ? {
+    pageTitle: 'HeyoSync Web Receiver',
+    badge: 'HeyoSync Zero-Install LAN Receiver',
+    title: 'Stream Ready — Tap for Fullscreen Audio',
+    hint: 'Press OK on TV remote or click below to unlock audio and start low-latency playback.',
+    play: 'Start Fullscreen Playback',
+    live: 'Live',
+    noMse: 'This browser does not support MSE low-latency decoding. Please install HeyoSync TV via 1-click ADB on your PC.',
+    buf: function(ms){ return 'LAN Direct · Buffer ' + ms + ' ms'; },
+    unsupported: function(m){ return 'Unsupported stream format: ' + m; },
+    initErr: function(m){ return 'Decoder buffer init failed: ' + m; },
+    connecting: 'Connecting low-latency stream…',
+    stopped: 'Casting stopped on PC. This one-time link has expired.',
+    disconnected: 'Disconnected from PC (casting stopped or network interrupted).'
+  } : {
+    pageTitle: 'HeyoSync 网页极速接收端',
+    badge: 'HeyoSync 局域网免装接收端',
+    title: '画面已就绪，点击开始有声全屏观看',
+    hint: '按电视遥控器「确认键」或点击下方按钮，自动解锁声音并低延迟追帧播放。',
+    play: '按确认键全屏开始播放',
+    live: '实时接收中',
+    noMse: '当前电视内置浏览器不支持 MSE 低延迟解码，建议在电脑端点击闪电图标通过 ADB 安装 HeyoSync TV 原生接收端。',
+    buf: function(ms){ return '局域网直连 · 缓冲 ' + ms + ' ms'; },
+    unsupported: function(m){ return '浏览器不支持流格式：' + m; },
+    initErr: function(m){ return '初始化解码缓冲区失败：' + m; },
+    connecting: '正在建立低延迟连接…',
+    stopped: '电脑端已停止本次投屏，链接已自动失效。',
+    disconnected: '与电脑的连接已断开（可能已停止投屏或网络波动）。'
+  };
+  document.documentElement.lang = isEn ? 'en' : 'zh-CN';
+  document.title = T.pageTitle;
+  badgeText.textContent = T.badge;
+  gateTitle.textContent = T.title;
+  statusMsg.textContent = T.hint;
+  playBtn.textContent = T.play;
+  hudText.textContent = T.live;
 
   const token = location.pathname.split('/').filter(Boolean).pop() || '';
   const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -46,7 +87,7 @@
 
   if (typeof MediaSource === 'undefined') {
     statusMsg.className = 'err';
-    statusMsg.textContent = '当前电视内置浏览器不支持 MSE 低延迟解码，建议在电脑端点击闪电图标通过 ADB 安装 HeyoSync TV 原生接收端。';
+    statusMsg.textContent = T.noMse;
     playBtn.style.display = 'none';
     return;
   }
@@ -79,14 +120,14 @@
     if (lag > 0.50) {
       video.currentTime = Math.max(0, end - 0.12);
     }
-    hudText.textContent = '局域网直连 · 缓冲 ' + Math.round(Math.max(0, lag) * 1000) + ' ms';
+    hudText.textContent = T.buf(Math.round(Math.max(0, lag) * 1000));
   }
 
   function setupMediaSource(codecMime) {
     mimeStr = codecMime;
     if (!MediaSource.isTypeSupported(codecMime)) {
       statusMsg.className = 'err';
-      statusMsg.textContent = '浏览器不支持流格式：' + codecMime;
+      statusMsg.textContent = T.unsupported(codecMime);
       return;
     }
     ms = new MediaSource();
@@ -102,7 +143,7 @@
         flushQueue();
       } catch (e) {
         statusMsg.className = 'err';
-        statusMsg.textContent = '初始化解码缓冲区失败：' + e.message;
+        statusMsg.textContent = T.initErr(e.message);
       }
     });
   }
@@ -111,7 +152,7 @@
     if (started) return;
     started = true;
     playBtn.disabled = true;
-    playBtn.textContent = '正在建立低延迟连接…';
+    playBtn.textContent = T.connecting;
 
     if (document.documentElement.requestFullscreen) {
       document.documentElement.requestFullscreen().catch(function(){});
@@ -128,7 +169,7 @@
             setupMediaSource(msg.mime);
           } else if (msg.type === 'stopped') {
             gate.style.display = 'flex';
-            statusMsg.textContent = '电脑端已停止本次投屏，链接已自动失效。';
+            statusMsg.textContent = T.stopped;
             playBtn.style.display = 'none';
           }
         } catch (_) {}
@@ -152,7 +193,7 @@
     ws.onclose = function() {
       hud.style.display = 'none';
       gate.style.display = 'flex';
-      statusMsg.textContent = '与电脑的连接已断开（可能已停止投屏或网络波动）。';
+      statusMsg.textContent = T.disconnected;
       playBtn.style.display = 'none';
     };
   }

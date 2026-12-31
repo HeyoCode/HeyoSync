@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { useI18n } from '../i18n';
 import {
   api,
   formatBytes,
@@ -18,9 +19,9 @@ interface AboutUpdateModalProps {
 
 const FALLBACK_META: AppMetaInfo = {
   appName: 'HeyoSync',
-  version: '0.1.1',
-  embeddedTvVersion: '0.1.4',
-  embeddedTvVersionCode: 5,
+  version: '0.1.2',
+  embeddedTvVersion: '0.1.5',
+  embeddedTvVersionCode: 6,
   author: 'Heyo',
   license: 'MIT License',
   githubRepoUrl: 'https://github.com/HeyoCode/HeyoSync',
@@ -57,6 +58,7 @@ export function AboutUpdateModal({
   onClose,
   onToast,
 }: AboutUpdateModalProps) {
+  const { bi, lang, setLang } = useI18n();
   const [meta, setMeta] = useState<AppMetaInfo>(FALLBACK_META);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(initialUpdate);
   const [checking, setChecking] = useState(false);
@@ -122,24 +124,24 @@ export function AboutUpdateModal({
     setCheckError(null);
     try {
       if (!isTauriRuntime()) {
-        setCheckError('预览模式无法连接在线更新服务');
+        setCheckError(bi('预览模式无法连接在线更新服务', 'Online update check is unavailable in preview mode'));
         return;
       }
       const res = await api.checkForUpdates(false);
       setUpdateInfo(res);
       if (res?.hasUpdate) {
         onUpdateFound(res);
-        onToast(`发现新版本 v${res.latestVersion}`);
+        onToast(bi(`发现新版本 v${res.latestVersion}`, `New version v${res.latestVersion} available`));
       } else if (res) {
         onUpdateFound(null);
-        onToast(`当前已是最新版本 v${res.currentVersion}`);
+        onToast(bi(`当前已是最新版本 v${res.currentVersion}`, `Already up to date (v${res.currentVersion})`));
       }
     } catch (e) {
       setCheckError(String(e));
     } finally {
       setChecking(false);
     }
-  }, [checking, updating, onToast, onUpdateFound]);
+  }, [checking, updating, onToast, onUpdateFound, bi]);
 
   const handleSelectMirror = useCallback(
     async (prefix: string) => {
@@ -148,14 +150,18 @@ export function AboutUpdateModal({
         const saved = isTauriRuntime() ? await api.setUpdateMirror(prefix) : prefix.trim();
         setMeta((prev) => ({ ...prev, mirrorPrefix: saved }));
         setCustomMirror(saved);
-        onToast(saved ? `已切换下载加速镜像` : '已恢复 GitHub 官方直连');
+        onToast(
+          saved
+            ? bi('已切换下载加速镜像', 'Download mirror saved')
+            : bi('已恢复 GitHub 官方直连', 'Restored direct GitHub connection'),
+        );
       } catch (e) {
         onToast(String(e), true);
       } finally {
         setSavingMirror(false);
       }
     },
-    [onToast],
+    [onToast, bi],
   );
 
   const handleInstallUpdate = useCallback(async () => {
@@ -167,29 +173,45 @@ export function AboutUpdateModal({
       downloadedBytes: 0,
       totalBytes: updateInfo.assetSize ?? 0,
       percent: 0,
-      message: '正在准备下载更新包…',
+      message: bi('正在准备下载更新包…', 'Preparing update download…'),
     });
     try {
-      await api.downloadAndInstallUpdate(updateInfo, meta.mirrorPrefix || null);
-      onToast('校验通过，正在自动替换并重启 HeyoSync…');
+      await api.downloadAndInstallUpdate(meta.mirrorPrefix || null);
+      onToast(bi('校验通过，正在自动替换并重启 HeyoSync…', 'SHA-256 verified, restarting HeyoSync…'));
     } catch (e) {
       setCheckError(String(e));
       setProgress(null);
       setUpdating(false);
     }
-  }, [updateInfo, updating, meta.mirrorPrefix, onToast]);
+  }, [updateInfo, updating, meta.mirrorPrefix, onToast, bi]);
 
   if (!open) return null;
 
-  const activeMirrorLabel =
-    meta.mirrorPresets.find((p) => p.prefix === meta.mirrorPrefix)?.name ||
-    (meta.mirrorPrefix ? '自定义镜像' : 'GitHub 官方直连');
+  const getMirrorName = (id: string, fallback: string) => {
+    if (id === 'gh-proxy') return bi('GH-Proxy 全球', 'GH-Proxy Global');
+    if (id === 'hk-gh-proxy') return bi('GH-Proxy 香港', 'GH-Proxy Hong Kong');
+    if (id === 'ghproxy-net') return bi('GHProxy 备用', 'GHProxy Backup');
+    return fallback;
+  };
+  const getMirrorDesc = (id: string, fallback: string) => {
+    if (id === 'gh-proxy') return bi('Cloudflare 边缘节点，通用稳定', 'Cloudflare edge node, globally stable');
+    if (id === 'hk-gh-proxy') return bi('香港近源节点，国内延迟低', 'Hong Kong edge node, low latency in CN');
+    if (id === 'ghproxy-net') return bi('备用公共开源加速节点', 'Backup public open-source mirror');
+    return fallback;
+  };
+
+  const matchedPreset = meta.mirrorPresets.find((p) => p.prefix === meta.mirrorPrefix);
+  const activeMirrorLabel = matchedPreset
+    ? getMirrorName(matchedPreset.id, matchedPreset.name)
+    : meta.mirrorPrefix
+      ? bi('自定义镜像', 'Custom Mirror')
+      : bi('GitHub 官方直连', 'Direct GitHub');
 
   return (
     <div
       className="modal-mask"
       role="dialog"
-      aria-label="关于 HeyoSync 与在线更新"
+      aria-label={bi('关于 HeyoSync 与在线更新', 'About HeyoSync & Updates')}
       onClick={(e) => {
         if (e.target === e.currentTarget && !updating) onClose();
       }}
@@ -211,7 +233,9 @@ export function AboutUpdateModal({
                 <span className="about-tv-badge num">TV v{meta.embeddedTvVersion}</span>
               </div>
               <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>
-                作者 <strong style={{ color: 'var(--text)', fontWeight: 600 }}>{meta.author}</strong> · {meta.license} · 局域网原生超清投屏引擎
+                {bi('作者', 'By')}{' '}
+                <strong style={{ color: 'var(--text)', fontWeight: 600 }}>{meta.author}</strong> · {meta.license} ·{' '}
+                {bi('局域网原生超清投屏引擎', 'LAN Native 2K/4K Casting Engine')}
               </div>
             </div>
           </div>
@@ -220,13 +244,13 @@ export function AboutUpdateModal({
             className="circle-btn"
             disabled={updating}
             onClick={onClose}
-            aria-label="关闭"
+            aria-label={bi('关闭', 'Close')}
           >
             ✕
           </button>
         </div>
 
-        {/* GitHub 页面快捷胶囊 */}
+        {/* GitHub 页面快捷胶囊 + 语言同步切换 */}
         <div className="about-links">
           <button
             type="button"
@@ -236,7 +260,7 @@ export function AboutUpdateModal({
             <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
               <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.56-.29-5.25-1.28-5.25-5.7 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.08 11.08 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.43-2.7 5.4-5.27 5.69.41.36.78 1.07.78 2.15 0 1.55-.01 2.8-.01 3.18 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z" />
             </svg>
-            <span>GitHub 主页</span>
+            <span>{bi('GitHub 主页', 'GitHub Repo')}</span>
           </button>
           <button
             type="button"
@@ -250,14 +274,25 @@ export function AboutUpdateModal({
             className="about-link-pill"
             onClick={() => void handleOpenLink(meta.githubIssuesUrl)}
           >
-            <span>💬 问题反馈</span>
+            <span>{bi('💬 问题反馈', '💬 Issues')}</span>
           </button>
           <button
             type="button"
             className="about-link-pill"
             onClick={() => void handleOpenLink(meta.githubAuthorUrl)}
           >
-            <span>👤 作者主页</span>
+            <span>{bi('👤 作者主页', '👤 Author')}</span>
+          </button>
+          <button
+            type="button"
+            className="about-link-pill"
+            onClick={() => setLang(lang === 'en' ? 'zh-CN' : 'en')}
+            data-tip={bi(
+              '切换界面语言，已连接的电视端将自动同步切换',
+              'Switch UI language; connected HeyoSync TV updates automatically',
+            )}
+          >
+            <span>🌐 {lang === 'en' ? '简体中文' : 'English'}</span>
           </button>
         </div>
 
@@ -267,13 +302,16 @@ export function AboutUpdateModal({
             <div>
               <div style={{ fontSize: 13.5, fontWeight: 600 }}>
                 {updateInfo?.hasUpdate
-                  ? `发现新版本 v${updateInfo.latestVersion}`
+                  ? bi(`发现新版本 v${updateInfo.latestVersion}`, `Update Available: v${updateInfo.latestVersion}`)
                   : updateInfo
-                    ? `已是最新版本 v${updateInfo.currentVersion}`
-                    : '在线更新'}
+                    ? bi(`已是最新版本 v${updateInfo.currentVersion}`, `Up to Date (v${updateInfo.currentVersion})`)
+                    : bi('在线更新', 'Online Updates')}
               </div>
               <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 2 }}>
-                下载路线：{activeMirrorLabel} · 全程强制 SHA-256 校验
+                {bi(
+                  `下载路线：${activeMirrorLabel} · 全程强制 SHA-256 校验`,
+                  `Route: ${activeMirrorLabel} · SHA-256 Verified`,
+                )}
               </div>
             </div>
             <button
@@ -282,7 +320,7 @@ export function AboutUpdateModal({
               disabled={checking || updating}
               onClick={() => void handleCheckUpdate()}
             >
-              {checking ? '检查中…' : '检查更新'}
+              {checking ? bi('检查中…', 'Checking…') : bi('检查更新', 'Check Now')}
             </button>
           </div>
 
@@ -303,8 +341,8 @@ export function AboutUpdateModal({
                   onClick={() => void handleInstallUpdate()}
                 >
                   {updating
-                    ? '正在更新…'
-                    : `立即更新并重启${updateInfo.assetSize ? ` (${formatBytes(updateInfo.assetSize)})` : ''}`}
+                    ? bi('正在更新…', 'Updating…')
+                    : `${bi('立即更新并重启', 'Update & Restart')}${updateInfo.assetSize ? ` (${formatBytes(updateInfo.assetSize)})` : ''}`}
                 </button>
                 <button
                   type="button"
@@ -312,7 +350,7 @@ export function AboutUpdateModal({
                   disabled={updating}
                   onClick={() => void handleOpenLink(updateInfo.releaseUrl)}
                 >
-                  浏览器下载
+                  {bi('浏览器下载', 'Download in Browser')}
                 </button>
               </div>
             </div>
@@ -339,7 +377,7 @@ export function AboutUpdateModal({
                 style={{ height: 26, fontSize: 11.5, flexShrink: 0 }}
                 onClick={() => void handleOpenLink(meta.githubReleasesUrl)}
               >
-                手动打开 Releases
+                {bi('手动打开 Releases', 'Open Releases')}
               </button>
             </div>
           )}
@@ -351,8 +389,8 @@ export function AboutUpdateModal({
               className="mirror-toggle"
               onClick={() => setMirrorOpen((v) => !v)}
             >
-              <span>自定义 GitHub 镜像加速前缀（可选）</span>
-              <span>{mirrorOpen ? '收起 ▲' : '展开 ▼'}</span>
+              <span>{bi('自定义 GitHub 镜像加速前缀（可选）', 'Custom GitHub Mirror Prefix (Optional)')}</span>
+              <span>{mirrorOpen ? bi('收起 ▲', 'Hide ▲') : bi('展开 ▼', 'Show ▼')}</span>
             </button>
 
             {mirrorOpen && (
@@ -364,7 +402,7 @@ export function AboutUpdateModal({
                     disabled={savingMirror || updating}
                     onClick={() => void handleSelectMirror('')}
                   >
-                    直连官方源
+                    {bi('直连官方源', 'Direct GitHub')}
                   </button>
                   {meta.mirrorPresets.map((preset) => (
                     <button
@@ -373,9 +411,9 @@ export function AboutUpdateModal({
                       className={`mirror-chip${meta.mirrorPrefix === preset.prefix ? ' active' : ''}`}
                       disabled={savingMirror || updating}
                       onClick={() => void handleSelectMirror(preset.prefix)}
-                      data-tip={`${preset.prefix} · ${preset.description}`}
+                      data-tip={`${preset.prefix} · ${getMirrorDesc(preset.id, preset.description)}`}
                     >
-                      {preset.name}
+                      {getMirrorName(preset.id, preset.name)}
                     </button>
                   ))}
                 </div>
@@ -384,7 +422,10 @@ export function AboutUpdateModal({
                     type="text"
                     className="mini-input"
                     style={{ height: 32, fontSize: 12 }}
-                    placeholder="留空直连官方源，或输入 https://你的镜像域名/"
+                    placeholder={bi(
+                      '留空直连官方源，或输入 https://你的镜像域名/',
+                      'Leave empty for direct, or enter https://your-mirror/',
+                    )}
                     value={customMirror}
                     disabled={savingMirror || updating}
                     onChange={(e) => setCustomMirror(e.target.value)}
@@ -401,7 +442,7 @@ export function AboutUpdateModal({
                     disabled={savingMirror || updating}
                     onClick={() => void handleSelectMirror(customMirror)}
                   >
-                    保存
+                    {bi('保存', 'Save')}
                   </button>
                 </div>
               </div>

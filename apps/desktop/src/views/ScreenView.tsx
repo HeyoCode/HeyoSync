@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import gsap from 'gsap';
+import { useI18n } from '../i18n';
 import type {
   AudioRouteMode,
   CaptureSourceInfo,
@@ -39,6 +40,7 @@ export function ScreenView({
   onChangePrefs,
   onStartLive,
 }: ScreenViewProps) {
+  const { bi } = useI18n();
   const rootRef = useRef<HTMLElement>(null);
   const [selectedId, setSelectedId] = useState<string>('');
   const [transport, setTransport] = useState<LiveTransportMode>('web');
@@ -81,11 +83,11 @@ export function ScreenView({
   const transportLabel =
     transport === 'heyosync-tv'
       ? selectedDevice?.appOnline
-        ? '通道：HeyoSync TV 低延迟'
-        : '通道：自动拉起 TV 端'
+        ? bi('通道：HeyoSync TV 低延迟', 'Route: HeyoSync TV')
+        : bi('通道：自动拉起 TV 端', 'Route: Auto-Wake TV')
       : transport === 'dlna-ts'
-        ? '通道：DLNA 实时兜底'
-        : '通道：网页极速免装';
+        ? bi('通道：DLNA 实时兜底', 'Route: DLNA Live')
+        : bi('通道：网页极速免装', 'Route: Web Cast');
 
   useEffect(() => {
     if (!rootRef.current) return;
@@ -110,43 +112,46 @@ export function ScreenView({
             <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2">
               <path d="M10 3.5L5.5 8 10 12.5" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
-            返回
+            {bi('返回', 'Back')}
           </button>
           <button
             type="button"
             className="mode-kicker"
             onClick={onRefreshSources}
             disabled={loadingSources}
-            data-tip="重新枚举当前显示器与可见应用窗口"
+            data-tip={bi('重新枚举当前显示器与可见应用窗口', 'Re-scan displays and visible windows')}
           >
-            {loadingSources ? '刷新中…' : '刷新窗口'}
+            {loadingSources ? bi('刷新中…', 'Refreshing…') : bi('刷新窗口', 'Refresh')}
           </button>
         </div>
 
         <div
           className="dock"
-          data-tip="防回声：有物理声卡时优先免驱静音本机，无音箱台式机自动切虚拟声卡"
+          data-tip={bi(
+            '防回声：有物理声卡时优先免驱静音本机，无音箱台式机自动切虚拟声卡',
+            'Anti-echo: mutes PC speakers via driverless loopback when available',
+          )}
         >
           <button
             type="button"
             className={`dock-btn${audioMode === 'tv-only' ? ' active' : ''}`}
             onClick={() => onChangePrefs({ audioMode: 'tv-only' })}
           >
-            仅电视声
+            {bi('仅电视声', 'TV Only')}
           </button>
           <button
             type="button"
             className={`dock-btn${audioMode === 'both' ? ' active' : ''}`}
             onClick={() => onChangePrefs({ audioMode: 'both' })}
           >
-            双端发声
+            {bi('双端发声', 'Both')}
           </button>
           <button
             type="button"
             className={`dock-btn${audioMode === 'pc-only' ? ' active' : ''}`}
             onClick={() => onChangePrefs({ audioMode: 'pc-only' })}
           >
-            静音
+            {bi('静音', 'Mute TV')}
           </button>
         </div>
       </div>
@@ -154,7 +159,9 @@ export function ScreenView({
       <div className="win-grid scroll-grid">
         {sources.length === 0 ? (
           <div className="tv-pop-empty" style={{ gridColumn: '1 / -1' }}>
-            {loadingSources ? '正在枚举显示器与桌面窗口…' : '未检测到可捕获源，请点击左上角刷新'}
+            {loadingSources
+              ? bi('正在枚举显示器与桌面窗口…', 'Enumerating displays & windows…')
+              : bi('未检测到可捕获源，请点击左上角刷新', 'No capture source found. Click Refresh')}
           </div>
         ) : (
           sources.map((src) => {
@@ -169,9 +176,15 @@ export function ScreenView({
                 data-tip={
                   isMon
                     ? src.isHdr
-                      ? 'DXGI 整屏捕获 · 自动执行 ACES HDR → SDR 色调映射防发灰'
-                      : 'DXGI 整屏捕获 · 硬件低延迟编码'
-                    : '单窗口隐私模式 · Win11 隐藏黄框，遮挡弹窗不穿帮'
+                      ? bi(
+                          'DXGI 整屏捕获 · 自动执行 ACES HDR → SDR 色调映射防发灰',
+                          'DXGI display capture · Real-time HDR → SDR LUT tone mapping',
+                        )
+                      : bi('DXGI 整屏捕获 · 硬件低延迟编码', 'DXGI display capture · Hardware low-latency encoding')
+                    : bi(
+                        '单窗口隐私模式 · Win11 隐藏黄框，遮挡弹窗不穿帮',
+                        'Single-window privacy mode · Borderless capture prevents notification leaks',
+                      )
                 }
               >
                 <div className="win-thumb" aria-hidden="true">
@@ -210,33 +223,45 @@ export function ScreenView({
             type="button"
             className={`dock-btn${quality === 'presentation' ? ' active' : ''}`}
             onClick={() => onChangePrefs({ quality: 'presentation' })}
-            data-tip="原生 1:1 点对点超清 · 2K/4K 零缩放损失 22~30 Mbps High Profile，桌面文字锐利如刀"
+            data-tip={bi(
+              '原生 1:1 点对点超清 · 2K/4K 零缩放损失 22~30 Mbps High Profile，桌面文字锐利如刀',
+              'Native 1:1 pixel-perfect 2K/4K @ 30fps (22–30 Mbps High Profile) for razor-sharp text',
+            )}
           >
-            原生超清
+            {bi('原生超清', 'Native HD')}
           </button>
           <button
             type="button"
             className={`dock-btn${quality === 'cinema' ? ' active' : ''}`}
             onClick={() => onChangePrefs({ quality: 'cinema' })}
-            data-tip="原生 60 帧高刷丝滑档 · 最高 2K 60fps 26 Mbps 硬件加速，动态视频与游戏更顺滑"
+            data-tip={bi(
+              '原生 60 帧高刷丝滑档 · 最高 2K 60fps 26 Mbps 硬件加速，动态视频与游戏更顺滑',
+              'Smooth 60fps mode up to 2K 60fps (26 Mbps) for fluid video & motion',
+            )}
           >
-            原生 60帧
+            {bi('原生 60帧', 'Native 60fps')}
           </button>
           <button
             type="button"
             className={`dock-btn${quality === 'low-bandwidth' ? ' active' : ''}`}
             onClick={() => onChangePrefs({ quality: 'low-bandwidth' })}
-            data-tip="弱网省流档 · 720p 30fps 双线性抗锯齿缩放，隔墙 Wi-Fi 稳定不断连"
+            data-tip={bi(
+              '弱网省流档 · 720p 30fps 双线性抗锯齿缩放，隔墙 Wi-Fi 稳定不断连',
+              'Low-bandwidth 720p 30fps with bilinear anti-aliasing for weak Wi-Fi',
+            )}
           >
-            720p 省流
+            {bi('720p 省流', '720p Saver')}
           </button>
           <button
             type="button"
             className={`dock-btn${isolateAppAudio ? ' active' : ''}`}
             onClick={() => onChangePrefs({ isolateAppAudio: !isolateAppAudio })}
-            data-tip="投单窗口时仅采集目标应用声音，自动屏蔽微信/系统提示音"
+            data-tip={bi(
+              '投单窗口时仅采集目标应用声音，自动屏蔽微信/系统提示音',
+              'Isolate target window audio and block system/chat notification sounds',
+            )}
           >
-            隔离提示音
+            {bi('隔离提示音', 'Isolate Audio')}
           </button>
         </div>
 
@@ -246,7 +271,10 @@ export function ScreenView({
               type="button"
               className="mode-kicker"
               onClick={cycleTransport}
-              data-tip="点击切换通道：HeyoSync TV (50~150ms) / 网页极速免装 (200~800ms) / DLNA 实时兜底"
+              data-tip={bi(
+                '点击切换通道：HeyoSync TV (50~150ms) / 网页极速免装 (200~800ms) / DLNA 实时兜底',
+                'Click to switch route: HeyoSync TV (50–150ms) / Web Cast / DLNA Live',
+              )}
             >
               {transportLabel}
             </button>
@@ -260,7 +288,7 @@ export function ScreenView({
             <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
               <polygon points="6,4 20,12 6,20" />
             </svg>
-            {starting ? '启动中…' : '开始投屏'}
+            {starting ? bi('启动中…', 'Starting…') : bi('开始投屏', 'Start Cast')}
           </button>
         </div>
       </div>

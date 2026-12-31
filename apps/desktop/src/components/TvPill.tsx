@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import gsap from 'gsap';
 import { getBrandSvg } from '../assets/tv-brands';
+import { useI18n } from '../i18n';
 import type { TvDevice } from '../types/ipc';
 
 interface TvPillProps {
@@ -13,22 +14,22 @@ interface TvPillProps {
   onAddManualIp: (ip: string) => Promise<boolean>;
 }
 
-function getDeviceStatus(dev: TvDevice | null, isLive: boolean) {
-  if (!dev) return { label: '未发现电视', dot: 'off' as const };
-  if (isLive) return { label: '投屏中', dot: 'ring' as const };
-  if (dev.appOnline) return { label: '增强端就绪', dot: 'ring' as const };
-  if (dev.hasTvApp && dev.adbAuthorized) return { label: '可唤醒', dot: 'idle' as const };
-  if (dev.dlnaAvTransport) return { label: 'DLNA 免装', dot: 'idle' as const };
-  if (dev.adbLegacyPort || dev.adbTlsPair) return { label: '可装端', dot: 'off' as const };
-  return { label: '已记录', dot: 'off' as const };
+function getDeviceStatus(dev: TvDevice | null, isLive: boolean, isEn: boolean) {
+  if (!dev) return { label: isEn ? 'No TV' : '未发现电视', dot: 'off' as const };
+  if (isLive) return { label: isEn ? 'Casting' : '投屏中', dot: 'ring' as const };
+  if (dev.appOnline) return { label: isEn ? 'TV App Ready' : '增强端就绪', dot: 'ring' as const };
+  if (dev.hasTvApp && dev.adbAuthorized) return { label: isEn ? 'Wakeable' : '可唤醒', dot: 'idle' as const };
+  if (dev.dlnaAvTransport) return { label: isEn ? 'DLNA Ready' : 'DLNA 免装', dot: 'idle' as const };
+  if (dev.adbLegacyPort || dev.adbTlsPair) return { label: isEn ? 'ADB Ready' : '可装端', dot: 'off' as const };
+  return { label: isEn ? 'Saved' : '已记录', dot: 'off' as const };
 }
 
-function getDeviceTag(dev: TvDevice): string {
+function getDeviceTag(dev: TvDevice, isEn: boolean): string {
   const parts: string[] = [dev.ip];
   if (dev.dlnaAvTransport) parts.push('DLNA');
-  if (dev.appOnline) parts.push('增强端');
+  if (dev.appOnline) parts.push(isEn ? 'TV App' : '增强端');
   else if (dev.adbLegacyPort) parts.push(`ADB:${dev.adbLegacyPort}`);
-  else if (dev.adbTlsPair) parts.push('ADB配对');
+  else if (dev.adbTlsPair) parts.push(isEn ? 'ADB Pair' : 'ADB配对');
   return parts.join(' · ');
 }
 
@@ -41,6 +42,7 @@ export function TvPill({
   onScan,
   onAddManualIp,
 }: TvPillProps) {
+  const { bi, isEn } = useI18n();
   const [open, setOpen] = useState(false);
   const [manualIp, setManualIp] = useState('');
   const [adding, setAdding] = useState(false);
@@ -80,7 +82,7 @@ export function TvPill({
     return () => ctx.revert();
   }, [open]);
 
-  const status = getDeviceStatus(selectedDevice, isLive);
+  const status = getDeviceStatus(selectedDevice, isLive, isEn);
   const pillSvg = getBrandSvg(selectedDevice?.brand ?? 'generic');
 
   const handleManualSubmit = async (e: FormEvent) => {
@@ -106,8 +108,11 @@ export function TvPill({
         aria-expanded={open}
         data-tip={
           selectedDevice
-            ? `${selectedDevice.name} (${selectedDevice.ip}) · 点击切换或手动输入 IP`
-            : '点击扫描局域网电视或手动输入电视 IP'
+            ? bi(
+                `${selectedDevice.name} (${selectedDevice.ip}) · 点击切换或手动输入 IP`,
+                `${selectedDevice.name} (${selectedDevice.ip}) · Click to switch or enter IP`,
+              )
+            : bi('点击扫描局域网电视或手动输入电视 IP', 'Click to scan LAN TVs or add IP manually')
         }
       >
         <span
@@ -115,11 +120,15 @@ export function TvPill({
           dangerouslySetInnerHTML={{ __html: pillSvg }}
         />
         <span className="tv-pill-name">
-          {selectedDevice ? selectedDevice.name : scanning ? '正在发现电视…' : '选择局域网电视'}
+          {selectedDevice
+            ? selectedDevice.name
+            : scanning
+              ? bi('正在发现电视…', 'Scanning TVs…')
+              : bi('选择局域网电视', 'Select LAN TV')}
         </span>
         <span className="tv-pill-stat num">
           <span className={`pulse-dot ${status.dot}`} />
-          <span>{scanning && !selectedDevice ? '扫描中' : status.label}</span>
+          <span>{scanning && !selectedDevice ? bi('扫描中', 'Scanning') : status.label}</span>
         </span>
         <svg
           width="14"
@@ -140,9 +149,9 @@ export function TvPill({
       </button>
 
       {open && (
-        <div className="tv-popover" ref={popRef} role="dialog" aria-label="局域网电视列表">
+        <div className="tv-popover" ref={popRef} role="dialog" aria-label={bi('局域网电视列表', 'LAN TV List')}>
           <div className="tv-pop-head">
-            <span>局域网发现 {devices.length} 台</span>
+            <span>{bi(`局域网发现 ${devices.length} 台`, `${devices.length} TV(s) Found`)}</span>
             <button
               type="button"
               onClick={onScan}
@@ -167,18 +176,20 @@ export function TvPill({
                 <path d="M21 12a9 9 0 1 1-2.64-6.36" strokeLinecap="round" />
                 <path d="M21 3v6h-6" strokeLinecap="round" strokeLinejoin="round" />
               </svg>
-              {scanning ? '扫描中' : '扫描'}
+              {scanning ? bi('扫描中', 'Scanning') : bi('扫描', 'Scan')}
             </button>
           </div>
 
           <div className="tv-pop-list">
             {devices.length === 0 ? (
               <div className="tv-pop-empty">
-                {scanning ? '正在探测有线与 Wi-Fi 同网段电视…' : '暂未发现电视，可点击扫描或在下方输入 IP'}
+                {scanning
+                  ? bi('正在探测有线与 Wi-Fi 同网段电视…', 'Scanning wired & Wi-Fi TVs on LAN…')
+                  : bi('暂未发现电视，可点击扫描或在下方输入 IP', 'No TV found. Click Scan or add IP below')}
               </div>
             ) : (
               devices.map((dev) => {
-                const st = getDeviceStatus(dev, isLive && selectedDevice?.id === dev.id);
+                const st = getDeviceStatus(dev, isLive && selectedDevice?.id === dev.id, isEn);
                 return (
                   <button
                     key={dev.id}
@@ -196,7 +207,7 @@ export function TvPill({
                       />
                       <span style={{ minWidth: 0 }}>
                         <div className="tv-opt-title">{dev.name}</div>
-                        <div className="tv-opt-tag num">{getDeviceTag(dev)}</div>
+                        <div className="tv-opt-tag num">{getDeviceTag(dev, isEn)}</div>
                       </span>
                     </span>
                     <span className={`pulse-dot ${st.dot}`} />
@@ -210,17 +221,17 @@ export function TvPill({
             <input
               type="text"
               className="manual-ip-input num"
-              placeholder="手动添加电视 IP，如 192.168.1.42"
+              placeholder={bi('手动添加电视 IP，如 192.168.1.42', 'Add TV IP manually, e.g. 192.168.1.42')}
               value={manualIp}
               onChange={(e) => setManualIp(e.target.value)}
-              aria-label="手动添加电视 IP"
+              aria-label={bi('手动添加电视 IP', 'Add TV IP manually')}
             />
             <button
               type="submit"
               className="manual-ip-btn"
               disabled={adding || !manualIp.trim()}
             >
-              {adding ? '探测…' : '+ IP'}
+              {adding ? bi('探测…', 'Probing…') : '+ IP'}
             </button>
           </form>
         </div>

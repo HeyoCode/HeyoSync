@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import gsap from 'gsap';
+import { useI18n } from '../i18n';
 import {
   api,
   formatBytes,
@@ -60,6 +61,7 @@ export function CinemaView({
   onOpenAdb,
   onToast,
 }: CinemaViewProps) {
+  const { bi } = useI18n();
   const rootRef = useRef<HTMLElement>(null);
   const [pos, setPos] = useState<DlnaPositionInfo>(INITIAL_POS);
   const [seekingVal, setSeekingVal] = useState<number | null>(null);
@@ -141,7 +143,7 @@ export function CinemaView({
         await onPushFile(picked, customSub, null, preferredMode, 0, 0);
       }
     } catch (err) {
-      onToast(`打开文件选择器失败：${String(err)}`, true);
+      onToast(bi(`打开文件选择器失败：${String(err)}`, `Failed to open file picker: ${String(err)}`), true);
     }
   };
 
@@ -149,22 +151,28 @@ export function CinemaView({
     if (!isTauriRuntime()) return;
     try {
       const picked = await open({
-        title: '选择外挂字幕（可选）',
+        title: bi('选择外挂字幕（可选）', 'Select External Subtitle (Optional)'),
         multiple: false,
-        filters: [{ name: '字幕文件', extensions: SUB_EXTS }],
+        filters: [{ name: bi('字幕文件', 'Subtitles'), extensions: SUB_EXTS }],
       });
       if (typeof picked === 'string' && picked.length > 0) {
         setCustomSub(picked);
-        onToast('已附挂外挂字幕，选片时将随视频推送');
+        onToast(bi('已附挂外挂字幕，选片时将随视频推送', 'Subtitle attached for next push'));
       }
     } catch (err) {
-      onToast(`选择字幕失败：${String(err)}`, true);
+      onToast(bi(`选择字幕失败：${String(err)}`, `Failed to select subtitle: ${String(err)}`), true);
     }
   };
 
   const handleSwitchMode = async (nextMode: MediaTranscodeMode) => {
     if (nextMode !== 'direct' && ffmpegCaps && !ffmpegCaps.available) {
-      onToast('本机未安装 ffmpeg，无法开启兼容转码（请保持原画直推）', true);
+      onToast(
+        bi(
+          '本机未安装 ffmpeg，无法开启兼容转码（请保持原画直推）',
+          'FFmpeg not found on this PC; please keep Direct mode',
+        ),
+        true,
+      );
       return;
     }
     setPreferredMode(nextMode);
@@ -204,8 +212,8 @@ export function CinemaView({
     if (!activeMedia || activeMedia.audioTracks.length <= 1) return;
     const nextIdx = (audioIdx + 1) % activeMedia.audioTracks.length;
     await runControl('audio_track', nextIdx);
-    const label = activeMedia.audioTracks[nextIdx]?.label ?? `音轨 ${nextIdx + 1}`;
-    onToast(`已切换音轨：${label}`);
+    const label = activeMedia.audioTracks[nextIdx]?.label ?? bi(`音轨 ${nextIdx + 1}`, `Track ${nextIdx + 1}`);
+    onToast(bi(`已切换音轨：${label}`, `Switched audio track: ${label}`));
   };
 
   const upperState = pos.transportState.toUpperCase();
@@ -223,19 +231,19 @@ export function CinemaView({
 
   const currentTrack = activeMedia?.audioTracks[audioIdx] ?? null;
   const stateChipText = isErr
-    ? '播放受阻'
+    ? bi('播放受阻', 'Playback Error')
     : isBuffering
       ? pos.bufferedPct > 0
-        ? `缓冲 ${pos.bufferedPct}%`
-        : '缓冲中…'
+        ? bi(`缓冲 ${pos.bufferedPct}%`, `Buffering ${pos.bufferedPct}%`)
+        : bi('缓冲中…', 'Buffering…')
       : isPaused
-        ? '已暂停'
-        : '播放中';
+        ? bi('已暂停', 'Paused')
+        : bi('播放中', 'Playing');
 
   const tvOutdated =
     activeMedia?.tvVersionCode !== undefined &&
     activeMedia?.tvVersionCode !== null &&
-    activeMedia.tvVersionCode < 5;
+    activeMedia.tvVersionCode < 6;
 
   const showCompatHintBanner =
     activeMedia &&
@@ -249,7 +257,7 @@ export function CinemaView({
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2">
             <path d="M10 3.5L5.5 8 10 12.5" strokeLinecap="round" strokeLinejoin="round" />
           </svg>
-          返回
+          {bi('返回', 'Back')}
         </button>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -258,17 +266,23 @@ export function CinemaView({
               type="button"
               className="mode-kicker"
               onClick={handlePickSubtitle}
-              data-tip="默认自动匹配视频同目录同名 .srt/.ass/.vtt；也可手动指定字幕文件"
+              data-tip={bi(
+                '默认自动匹配视频同目录同名 .srt/.ass/.vtt；也可手动指定字幕文件',
+                'Auto-matches .srt/.ass/.vtt in the same folder, or pick manually',
+              )}
             >
-              {customSub ? '已附挂字幕 ✓' : '+ 字幕'}
+              {customSub ? bi('已附挂字幕 ✓', 'Subtitle ✓') : bi('+ 字幕', '+ Subtitle')}
             </button>
           )}
           <div
             className="dock"
             data-tip={
               ffmpegCaps?.available
-                ? `已就绪本机 FFmpeg（${ffmpegCaps.isHardware ? ffmpegCaps.videoEncoder + ' 硬编' : '软编'}）：60GB 原盘或老电视黑屏可秒切兼容转码`
-                : '本机未检测到 ffmpeg，当前仅支持原画直推'
+                ? bi(
+                    `已就绪本机 FFmpeg（${ffmpegCaps.isHardware ? ffmpegCaps.videoEncoder + ' 硬编' : '软编'}）：60GB 原盘或老电视黑屏可秒切兼容转码`,
+                    `Local FFmpeg ready (${ffmpegCaps.isHardware ? ffmpegCaps.videoEncoder + ' HW' : 'SW'}): switch to Compatible Transcode for large remuxes`,
+                  )
+                : bi('本机未检测到 ffmpeg，当前仅支持原画直推', 'FFmpeg not found; direct push only')
             }
           >
             <button
@@ -276,27 +290,36 @@ export function CinemaView({
               className={`dock-btn${preferredMode === 'direct' ? ' active' : ''}`}
               disabled={pushing}
               onClick={() => void handleSwitchMode('direct')}
-              data-tip="零转码原画直推（512KB 高速流式直出，零 CPU/GPU 占用）"
+              data-tip={bi(
+                '零转码原画直推（512KB 高速流式直出，零 CPU/GPU 占用）',
+                'Zero-transcode direct push (original quality, zero CPU/GPU load)',
+              )}
             >
-              原画直推
+              {bi('原画直推', 'Direct')}
             </button>
             <button
               type="button"
               className={`dock-btn${preferredMode === 'audio-compat' ? ' active' : ''}`}
               disabled={pushing || !canTranscode}
               onClick={() => void handleSwitchMode('audio-compat')}
-              data-tip="视频无损直通，仅将 TrueHD / DTS-HD 实时转为兼容 AAC 解决无声"
+              data-tip={bi(
+                '视频无损直通，仅将 TrueHD / DTS-HD 实时转为兼容 AAC 解决无声',
+                'Video passthrough; transcodes TrueHD/DTS-HD audio to AAC only',
+              )}
             >
-              仅转音频
+              {bi('仅转音频', 'Audio Compat')}
             </button>
             <button
               type="button"
               className={`dock-btn${preferredMode === 'compat-1080p' ? ' active' : ''}`}
               disabled={pushing || !canTranscode}
               onClick={() => void handleSwitchMode('compat-1080p')}
-              data-tip="硬件实时转 1080p 8-bit H.264 + AAC（专治 60GB 4K 杜比视界原盘与百兆网口老电视黑屏）"
+              data-tip={bi(
+                '硬件实时转 1080p 8-bit H.264 + AAC（专治 60GB 4K 杜比视界原盘与百兆网口老电视黑屏）',
+                'Hardware real-time 1080p 8-bit H.264 + AAC for older TVs & 4K remuxes',
+              )}
             >
-              兼容转码
+              {bi('兼容转码', 'Compat Transcode')}
             </button>
           </div>
         </div>
@@ -318,7 +341,7 @@ export function CinemaView({
                     {stateChipText}
                   </span>
                   {pos.speedMbs > 0 ? ` · ${pos.speedMbs.toFixed(1)} MB/s` : ''}
-                  {activeMedia.subtitleDetected ? ' · 字幕' : ''}
+                  {activeMedia.subtitleDetected ? bi(' · 字幕', ' · Sub') : ''}
                 </div>
               </div>
               <button
@@ -326,19 +349,25 @@ export function CinemaView({
                 className="mode-kicker"
                 onClick={handlePickVideo}
                 disabled={pushing}
-                data-tip="切换推送另一部本地视频（旧链接与转码进程自动销毁）"
+                data-tip={bi(
+                  '切换推送另一部本地视频（旧链接与转码进程自动销毁）',
+                  'Switch to another local movie (previous stream is cleaned up automatically)',
+                )}
               >
-                换片
+                {bi('换片', 'Change')}
               </button>
             </div>
 
             {tvOutdated && (
               <div className="cinema-hint-bar">
                 <span className="cinema-hint-text">
-                  当前电视端为旧版，请先升级至 v0.1.3 以解除 60GB 大文件与转码流缓冲死锁
+                  {bi(
+                    '当前电视端为旧版，建议一键升级至 v0.1.5（支持多语言自动跟随与 4K 超清优化）',
+                    'Outdated TV app detected — upgrade to v0.1.5 for language sync & 4K optimizations',
+                  )}
                 </span>
                 <button type="button" className="diag-mini-btn" onClick={onOpenAdb}>
-                  一键升级
+                  {bi('一键升级', 'Upgrade')}
                 </button>
               </div>
             )}
@@ -359,7 +388,7 @@ export function CinemaView({
                       )
                     }
                   >
-                    {pushing ? '切换中…' : '切兼容转码'}
+                    {pushing ? bi('切换中…', 'Switching…') : bi('切兼容转码', 'Use Compat')}
                   </button>
                 )}
               </div>
@@ -387,7 +416,7 @@ export function CinemaView({
                     void runControl('seek', target);
                   }
                 }}
-                aria-label="播放进度"
+                aria-label={bi('播放进度', 'Playback progress')}
               />
               <div className="cinema-time-row num">
                 <span>{formatDuration(displaySec)}</span>
@@ -402,7 +431,7 @@ export function CinemaView({
                   type="button"
                   className="dock-btn"
                   onClick={() => void runControl('seek', Math.max(0, pos.relTimeSec - 15))}
-                  data-tip="后退 15 秒"
+                  data-tip={bi('后退 15 秒', 'Rewind 15s')}
                 >
                   -15s
                 </button>
@@ -411,13 +440,13 @@ export function CinemaView({
                   className="dock-btn active"
                   onClick={() => void runControl(isPaused ? 'play' : 'pause')}
                 >
-                  {isPaused ? '继续' : '暂停'}
+                  {isPaused ? bi('继续', 'Resume') : bi('暂停', 'Pause')}
                 </button>
                 <button
                   type="button"
                   className="dock-btn"
                   onClick={() => void runControl('seek', pos.relTimeSec + 15)}
-                  data-tip="快进 15 秒"
+                  data-tip={bi('快进 15 秒', 'Forward 15s')}
                 >
                   +15s
                 </button>
@@ -426,24 +455,30 @@ export function CinemaView({
                     type="button"
                     className="dock-btn"
                     onClick={() => void handleCycleAudioTrack()}
-                    data-tip={`点击切换音轨（当前：${currentTrack?.label ?? '默认'}，共 ${activeMedia.audioTracks.length} 轨）`}
+                    data-tip={bi(
+                      `点击切换音轨（当前：${currentTrack?.label ?? '默认'}，共 ${activeMedia.audioTracks.length} 轨）`,
+                      `Switch audio track (Current: ${currentTrack?.label ?? 'Default'})`,
+                    )}
                   >
-                    音轨 {audioIdx + 1}/{activeMedia.audioTracks.length}
+                    {bi(`音轨 ${audioIdx + 1}/${activeMedia.audioTracks.length}`, `Audio ${audioIdx + 1}/${activeMedia.audioTracks.length}`)}
                   </button>
                 )}
                 <button
                   type="button"
                   className="dock-btn danger"
                   onClick={() => void onStopMedia()}
-                  data-tip="停止电视播放并立即吊销本地文件访问 Token 与转码进程"
+                  data-tip={bi(
+                    '停止电视播放并立即吊销本地文件访问 Token 与转码进程',
+                    'Stop TV playback and revoke local file stream token',
+                  )}
                 >
-                  停止
+                  {bi('停止', 'Stop')}
                 </button>
               </div>
 
               {selectedDevice?.dlnaRenderingCtrl && !activeMedia.viaTvApp && (
-                <label className="vol-wrap" data-tip="调节电视端播放音量">
-                  <span>音量</span>
+                <label className="vol-wrap" data-tip={bi('调节电视端播放音量', 'Adjust TV volume')}>
+                  <span>{bi('音量', 'Vol')}</span>
                   <input
                     type="range"
                     className="vol-slider"
@@ -453,7 +488,7 @@ export function CinemaView({
                     onChange={(e) => setVolVal(Number(e.target.value))}
                     onMouseUp={() => void runControl('volume', volVal)}
                     onTouchEnd={() => void runControl('volume', volVal)}
-                    aria-label="电视音量"
+                    aria-label={bi('电视音量', 'TV Volume')}
                   />
                   <span className="num" style={{ minWidth: 24, textAlign: 'right' }}>
                     {volVal}
@@ -467,7 +502,7 @@ export function CinemaView({
         <div
           className={`cinema-drop${dragHover ? ' drag-over' : ''}`}
           role="region"
-          aria-label="拖入本地视频直推区"
+          aria-label={bi('拖入本地视频直推区', 'Drop local movie to push')}
         >
           <svg
             width="38"
@@ -484,18 +519,24 @@ export function CinemaView({
 
           <div style={{ fontSize: 15, fontWeight: 600, textAlign: 'center' }}>
             {pushing
-              ? '正在准备并推送至电视…'
+              ? bi('正在准备并推送至电视…', 'Preparing & pushing to TV…')
               : dragHover
-                ? '松开鼠标，立即推送到电视'
-                : '将本地视频拖到这里，或点击选片'}
+                ? bi('松开鼠标，立即推送到电视', 'Drop to push to TV immediately')
+                : bi('将本地视频拖到这里，或点击选片', 'Drop a local movie here, or pick a file')}
           </div>
 
           <div style={{ fontSize: 12, color: 'var(--muted)', textAlign: 'center' }}>
             {selectedDevice
               ? canPlay
-                ? `目标：${selectedDevice.name} (${selectedDevice.ip}) · ${selectedDevice.appOnline ? 'HeyoSync TV 增强端' : 'DLNA 免装'}`
-                : `「${selectedDevice.name}」未发现可播放通道，请切换电视或先装端`
-              : '请先在顶部胶囊选择一台局域网电视'}
+                ? bi(
+                    `目标：${selectedDevice.name} (${selectedDevice.ip}) · ${selectedDevice.appOnline ? 'HeyoSync TV 增强端' : 'DLNA 免装'}`,
+                    `Target: ${selectedDevice.name} (${selectedDevice.ip}) · ${selectedDevice.appOnline ? 'HeyoSync TV' : 'DLNA Direct'}`,
+                  )
+                : bi(
+                    `「${selectedDevice.name}」未发现可播放通道，请切换电视或先装端`,
+                    `"${selectedDevice.name}" has no playback route; switch TV or deploy TV app`,
+                  )
+              : bi('请先在顶部胶囊选择一台局域网电视', 'Select a LAN TV from the top pill first')}
           </div>
 
           <button
@@ -507,7 +548,7 @@ export function CinemaView({
             <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
               <polygon points="6,4 20,12 6,20" />
             </svg>
-            {pushing ? '推送中…' : '选择本地视频'}
+            {pushing ? bi('推送中…', 'Pushing…') : bi('选择本地视频', 'Choose Movie File')}
           </button>
         </div>
       )}

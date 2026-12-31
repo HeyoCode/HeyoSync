@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use tokio::sync::Mutex;
 
-const EMBEDDED_TV_VERSION_CODE: u32 = 5;
+const EMBEDDED_TV_VERSION_CODE: u32 = 6;
 
 /// 本地影片直推后端（透明支持免装 DLNA 与 HeyoSync TV Media3 增强端）
 enum MediaTransport {
@@ -201,6 +201,8 @@ struct BackendState {
     pending_pin: Arc<Mutex<Option<PendingPinSession>>>,
     pending_approved: Arc<Mutex<Option<(Ipv4Addr, Arc<TvStreamClient>)>>>,
     last_failure: Mutex<Option<TroubleshootHint>>,
+    app_lang: Mutex<String>,
+    last_update_check: Mutex<Option<updater::UpdateCheckResult>>,
     client_id: String,
     client_name: String,
     pubkey_fp: String,
@@ -245,6 +247,10 @@ impl BackendState {
             pending_pin: Arc::new(Mutex::new(None)),
             pending_approved: Arc::new(Mutex::new(None)),
             last_failure: Mutex::new(None),
+            app_lang: Mutex::new(
+                updater::get_saved_language().unwrap_or_else(|| "zh-CN".to_string()),
+            ),
+            last_update_check: Mutex::new(None),
             client_id,
             client_name,
             pubkey_fp,
@@ -394,14 +400,19 @@ impl BackendState {
             *self.pending_pin.lock().await = None;
         }
 
-        let try_begin = || async {
-            TvStreamClient::begin_connect(
-                dev.ip,
-                &self.client_id,
-                &self.client_name,
-                &self.pubkey_fp,
-            )
-            .await
+        let lang = self.app_lang.lock().await.clone();
+        let try_begin = || {
+            let lang_ref = lang.clone();
+            async move {
+                TvStreamClient::begin_connect(
+                    dev.ip,
+                    &self.client_id,
+                    &self.client_name,
+                    &self.pubkey_fp,
+                    &lang_ref,
+                )
+                .await
+            }
         };
 
         let handle_outcome = async |outcome: Result<TvConnectOutcome, TvClientError>| -> Option<Result<Arc<TvStreamClient>, String>> {
@@ -497,7 +508,7 @@ async fn get_embedded_apk_info(app: AppHandle) -> Result<EmbeddedApkInfo, String
             available: true,
             path: p.to_string_lossy().into_owned(),
             size_bytes: size,
-            version_name: "0.1.4".to_string(),
+            version_name: updater::EMBEDDED_TV_VERSION.to_string(),
             version_code: EMBEDDED_TV_VERSION_CODE,
         })
     } else {
@@ -505,7 +516,7 @@ async fn get_embedded_apk_info(app: AppHandle) -> Result<EmbeddedApkInfo, String
             available: false,
             path: String::new(),
             size_bytes: 0,
-            version_name: "0.1.4".to_string(),
+            version_name: updater::EMBEDDED_TV_VERSION.to_string(),
             version_code: EMBEDDED_TV_VERSION_CODE,
         })
     }
@@ -832,6 +843,7 @@ async fn start_live_cast(
         None
     };
 
+    let cur_lang = state.app_lang.lock().await.clone();
     let live = match ActiveLiveSession::start(
         app.clone(),
         source,
@@ -842,6 +854,7 @@ async fn start_live_cast(
         tv_client,
         dlna_target,
         state.dlna_client.clone(),
+        cur_lang,
     )
     .await
     {
@@ -1510,18 +1523,31 @@ async fn set_update_mirror(prefix: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn check_for_updates(auto_mode: Option<bool>) -> Result<Option<updater::UpdateCheckResult>, String> {
-    updater::check_for_updates(auto_mode.unwrap_or(false)).await
+async fn check_for_updates(
+    state: State<'_, BackendState>,
+    auto_mode: Option<bool>,
+) -> Result<Option<updater::UpdateCheckResult>, String> {
+    let res = updater::check_for_updates(auto_mode.unwrap_or(false)).await?;
+    if let Some(ref found) = res {
+        *state.last_update_check.lock().await = Some(found.clone());
+    }
+    Ok(res)
 }
 
 #[tauri::command]
 async fn download_and_install_update(
     app: AppHandle,
     state: State<'_, BackendState>,
-    info: updater::UpdateCheckResult,
     mirror_override: Option<String>,
 ) -> Result<(), String> {
-    updater::download_and_prepare_update(&app, info, mirror_override).await?;
+    // 纵深防御：只消费后端缓存的权威 Release 元数据，绝不信任前端回传的 URL / 哈希 / 版本号
+    let cached = state
+        .last_update_check
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "请先点击「检查更新」获取官方版本信息后再执行更新".to_string())?;
+    updater::download_and_prepare_update(&app, cached, mirror_override).await?;
 
     // 替换重启前先优雅终止活跃投屏会话并强制恢复电脑系统音频，防止残留静音
     let _ = stop_session(app.clone(), state).await;
@@ -1539,6 +1565,58 @@ async fn download_and_install_update(
 #[tauri::command]
 async fn open_external_url(url: String) -> Result<(), String> {
     updater::open_external_url(&url)
+}
+
+#[tauri::command]
+async fn get_app_language(state: State<'_, BackendState>) -> Result<Option<String>, String> {
+    let saved = updater::get_saved_language();
+    if let Some(ref l) = saved {
+        *state.app_lang.lock().await = l.clone();
+    }
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn set_app_language(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+    lang: String,
+    persist: Option<bool>,
+) -> Result<String, String> {
+    let normalized = if persist.unwrap_or(true) {
+        updater::save_language(&lang)?
+    } else {
+        updater::normalize_language(&lang).to_string()
+    };
+    *state.app_lang.lock().await = normalized.clone();
+    tray::update_tray_language(&app, &normalized);
+
+    // 若当前正连接 HeyoSync TV（无论是实时投屏还是本地影片直推），立刻实时热切换电视端语言，并同步刷新网页码 QR！
+    let mut updated_web_url: Option<String> = None;
+    {
+        let mut live_guard = state.active_live.lock().await;
+        if let Some(live) = live_guard.as_mut() {
+            live.set_language(&normalized).await;
+            updated_web_url = Some(live.dto.web_url.clone());
+        }
+    }
+    if let Some(url) = updated_web_url {
+        {
+            let mut snap = state.snapshot.lock().await;
+            snap.web_receiver_url = Some(url);
+        }
+        state.emit_snapshot(&app).await;
+    }
+    {
+        let media_guard = state.active_media.lock().await;
+        if let Some(media) = media_guard.as_ref() {
+            if let MediaTransport::HeyoSyncTv { ref client } = media.transport {
+                let _ = client.set_language(&normalized).await;
+            }
+        }
+    }
+
+    Ok(normalized)
 }
 
 pub fn run() {
@@ -1583,9 +1661,12 @@ pub fn run() {
             check_for_updates,
             download_and_install_update,
             open_external_url,
+            get_app_language,
+            set_app_language,
         ])
         .setup(|app| {
-            tray::setup_tray(app.handle())?;
+            let init_lang = updater::get_saved_language().unwrap_or_else(|| "zh-CN".to_string());
+            tray::setup_tray(app.handle(), &init_lang)?;
             if let Some(main_win) = app.get_webview_window(tray::MAIN_WINDOW_LABEL) {
                 tray::attach_destroy_on_close(&main_win);
             }

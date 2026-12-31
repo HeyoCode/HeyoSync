@@ -19,40 +19,47 @@
 
 ### 1.1 握手与首次 4 位 PIN 信任白名单
 
-1. 发送端连接后发送 `HELLO`：
+1. 发送端连接后发送 `HELLO`（可选携带 `lang` 让电视端自动跟随电脑端语言，连首次 PIN 配对弹窗也同步生效）：
    ```json
    {
      "type": "HELLO",
      "protocol": 1,
      "client_id": "uuid-v4",
      "client_name": "DESKTOP-WORKSTATION",
-     "pubkey_fp": "sha256-hex"
+     "pubkey_fp": "sha256-hex",
+     "lang": "zh-CN"
    }
    ```
 2. 若接收端开启信任验证且 `client_id + pubkey_fp` 不在白名单中，电视端弹出 4 位随机 PIN 与遥控器确认框，并返回：
    ```json
    { "type": "PIN_REQUIRED", "expires_sec": 60 }
    ```
-   用户可在电脑输入 4 位 PIN（发送 `PIN_VERIFY`）或直接用遥控器点击“允许并永久信任”，通过后写入白名单并返回 `HELLO_ACK`：
+   用户可在电脑输入 4 位 PIN（发送 `PIN_VERIFY`；输错返回 `PIN_ERROR`，拒绝返回 `AUTH_DENIED`）或直接用遥控器点击“允许并永久信任”，通过后写入白名单并返回 `HELLO_ACK`：
    ```json
    {
      "type": "HELLO_ACK",
-     "device_name": "客厅 小米电视 S Pro 75",
-     "app_version": "0.1.0",
-     "screen_width": 3840,
-     "screen_height": 2160,
-     "video_codecs": ["h264", "hevc"],
-     "audio_ext": ["ac3", "eac3", "dts", "flac", "aac"]
+     "device_name": "客厅 小米电视 4",
+     "app_version": "0.1.5",
+     "version_code": 6,
+     "sdk_int": 23,
+     "max_width": 3840,
+     "max_height": 2160,
+     "max_blocks_per_sec": 972000,
+     "video_codecs": ["h264"],
+     "audio_ext": ["aac", "mp3", "pcm"]
    }
    ```
 
 ### 1.2 会话控制指令
 
-- `STREAM_START`：`{ "type": "STREAM_START", "video": "h264", "width": 1920, "height": 1080, "fps": 60, "audio": "aac", "sample_rate": 48000, "channels": 2 }`
+- `STREAM_START`：`{ "type": "STREAM_START", "video": "h264", "width": 2560, "height": 1440, "fps": 30, "audio": "aac", "sample_rate": 48000, "channels": 2, "sps_b64": "...", "pps_b64": "..." }`
+- `STREAM_READY`（TV 端 Surface 就绪或恢复后上行，请求立即补发 IDR）：`{ "type": "STREAM_READY" }`
 - `STREAM_PAUSE`：`{ "type": "STREAM_PAUSE", "black_mask": true }`
 - `STREAM_STOP`：`{ "type": "STREAM_STOP" }`
-- `MEDIA_PUSH`：`{ "type": "MEDIA_PUSH", "url": "http://192.168.1.10:8899/media/<token>/movie.mkv", "sub_url": "http://192.168.1.10:8899/media/<token>/sub.ass", "title": "沙丘2" }`
+- `MEDIA_PUSH`：`{ "type": "MEDIA_PUSH", "url": "http://192.168.1.10:19850/media/<token>/movie.mkv", "sub_url": "http://192.168.1.10:19850/media/<token>/sub.ass", "title": "Movie" }`
 - `MEDIA_CMD`：`{ "type": "MEDIA_CMD", "action": "play|pause|seek|volume|audio_track|sub_track|speed", "value": "..." }`
+- `MEDIA_SEEK_REQ`（TV 遥控器在转码流下上行快进/后退请求）：`{ "type": "MEDIA_SEEK_REQ", "delta_sec": 15 }`
+- `SET_LANGUAGE`（电脑端切换界面语言时实时同步电视端，不断流原地刷新）：`{ "type": "SET_LANGUAGE", "lang": "zh-CN|en" }`
 - `CLOCK_PING` / `CLOCK_PONG`（每 `2s`）：`{ "type": "CLOCK_PING", "t0_us": 123456789 }` → `{ "type": "CLOCK_PONG", "t0_us": 123456789, "tv_us": 987654321 }`
 - `TELEMETRY`（TV 端每 `1s` 上报）：`{ "type": "TELEMETRY", "decode_fps": 60.0, "dropped": 0, "buffer_ms": 24, "position_ms": 0, "duration_ms": 0, "audio_tracks": [], "sub_tracks": [] }`
 

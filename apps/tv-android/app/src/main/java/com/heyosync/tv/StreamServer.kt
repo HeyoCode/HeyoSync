@@ -28,6 +28,8 @@ class StreamServer(
     private val listener: Listener
 ) {
     interface Listener {
+        fun onLanguageChanged(lang: String, persist: Boolean)
+        fun onLanguageRevert()
         fun onPinChallenge(clientName: String, pin: String, onRemoteApprove: () -> Unit, onRemoteReject: () -> Unit)
         fun onPinDismiss()
         fun onClientConnected(clientName: String)
@@ -157,6 +159,11 @@ class StreamServer(
             val clientId = firstMsg.optString("client_id").ifEmpty { "unknown" }
             val clientName = firstMsg.optString("client_name").ifEmpty { "Windows PC" }
             val pubkeyFp = firstMsg.optString("pubkey_fp")
+            val helloLang = firstMsg.optString("lang")
+            // 未通过 PIN 鉴权前仅作会话临时预览（persist = false），杜绝局域网未授权设备持久化篡改语言
+            if (helloLang.isNotBlank()) {
+                listener.onLanguageChanged(helloLang, persist = false)
+            }
 
             if (!trustStore.isTrusted(clientId, pubkeyFp)) {
                 val cacheKey = "$clientId|$pubkeyFp"
@@ -189,7 +196,10 @@ class StreamServer(
                     onRemoteReject = {
                         synchronized(pinCacheLock) { cachedPinKey = null; cachedPinCode = null }
                         rejected.set(true)
-                        runCatching { socket.close() }
+                        Thread({ runCatching { socket.close() } }, "heyosync-pin-reject").apply {
+                            isDaemon = true
+                            start()
+                        }
                     }
                 )
 
@@ -211,7 +221,7 @@ class StreamServer(
                             } else {
                                 sendJson(output, JSONObject().apply {
                                     put("type", "PIN_ERROR")
-                                    put("message", "配对码错误，请核对电视屏幕上的 4 位数字")
+                                    put("message", TvI18n.pinWrongMessage())
                                 })
                             }
                         }
@@ -224,6 +234,7 @@ class StreamServer(
                 }
 
                 if (!approved.get()) {
+                    listener.onLanguageRevert()
                     runCatching {
                         sendJson(output, JSONObject().apply {
                             put("type", "AUTH_DENIED")
@@ -231,6 +242,11 @@ class StreamServer(
                     }
                     return
                 }
+            }
+
+            // 鉴权通过后正式持久化电脑端语言
+            if (helloLang.isNotBlank()) {
+                listener.onLanguageChanged(helloLang, persist = true)
             }
 
             activeAuthed = true
@@ -316,7 +332,7 @@ class StreamServer(
                         runCatching { oldMedia?.close() }
                         val url = msg.optString("url")
                         val sub = msg.optString("sub_url").takeIf { it.isNotBlank() }
-                        val title = msg.optString("title", "正在播放")
+                        val title = msg.optString("title").ifBlank { TvI18n.defaultMediaTitle() }
                         if (url.isNotBlank()) {
                             listener.onMediaPush(url, sub, title)
                         }
@@ -326,6 +342,12 @@ class StreamServer(
                             msg.optString("action"),
                             msg.optString("value").takeIf { it.isNotBlank() }
                         )
+                    }
+                    "SET_LANGUAGE" -> {
+                        val nextLang = msg.optString("lang")
+                        if (nextLang.isNotBlank()) {
+                            listener.onLanguageChanged(nextLang, persist = true)
+                        }
                     }
                 }
             }

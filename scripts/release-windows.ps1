@@ -4,7 +4,7 @@
   串联：构建内嵌双 ABI TV APK (<=14MB) -> 全量 Rust 单元测试 -> 前端构建 (<500KB) -> 桌面 Release 编译 -> 组装绿色便携 ZIP (<=28MB) + SHA-256 校验清单。
 #>
 param(
-    [string]$Version = "0.1.0",
+    [string]$Version = "",
     [int]$MaxApkMB = 14,
     [int]$MaxBundleMB = 28,
     [int]$MaxFrontendKB = 500
@@ -13,6 +13,15 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = Resolve-Path "$PSScriptRoot\.."
 Set-Location $RepoRoot
+
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $CargoToml = Get-Content (Join-Path $RepoRoot "Cargo.toml") -Raw
+    if ($CargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+        $Version = $Matches[1]
+    } else {
+        throw "无法从 Cargo.toml 自动解析版本号，请显式传入 -Version"
+    }
+}
 
 Write-Host "=================================================" -ForegroundColor Cyan
 Write-Host "  HeyoSync v$Version Windows 发布流水线启动" -ForegroundColor Cyan

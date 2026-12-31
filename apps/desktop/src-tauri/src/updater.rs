@@ -18,7 +18,7 @@ use tauri::{AppHandle, Emitter};
 
 pub const APP_NAME: &str = "HeyoSync";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const EMBEDDED_TV_VERSION: &str = "0.1.4";
+pub const EMBEDDED_TV_VERSION: &str = "0.1.5";
 pub const AUTHOR_NAME: &str = "Heyo";
 pub const LICENSE_NAME: &str = "MIT License";
 pub const GITHUB_REPO_URL: &str = "https://github.com/HeyoCode/HeyoSync";
@@ -89,7 +89,7 @@ pub struct UpdateProgressEvent {
     pub message: String,
 }
 
-/// 持久化更新偏好与自动检查冷却状态
+/// 持久化更新偏好、界面语言与自动检查状态
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UpdatePersistedState {
@@ -97,6 +97,8 @@ struct UpdatePersistedState {
     mirror_prefix: String,
     #[serde(default)]
     last_auto_check_ts: u64,
+    #[serde(default)]
+    language: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -168,7 +170,7 @@ fn save_persisted_state(state: &UpdatePersistedState) -> Result<(), String> {
     Ok(())
 }
 
-/// 规范化并校验镜像前缀：空串表示直连官方源；非空时必须为合法 https:// 前缀
+/// 规范化并校验镜像前缀：空串表示直连官方源；非空时必须为合法 https:// 公网域名（禁止内网 SSRF、userinfo 与 query 注入）
 pub fn normalize_mirror_prefix(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -180,9 +182,23 @@ pub fn normalize_mirror_prefix(raw: &str) -> Result<String, String> {
     if !trimmed.starts_with("https://") {
         return Err("镜像加速前缀必须以 https:// 开头（例如 https://gh-proxy.com/）".into());
     }
-    let host_part = &trimmed["https://".len()..];
-    if host_part.is_empty() || host_part.starts_with('/') || !host_part.contains('.') {
-        return Err("镜像加速前缀缺少有效的域名".into());
+    if trimmed.contains('@') || trimmed.contains('?') || trimmed.contains('#') || trimmed.contains('\\') {
+        return Err("镜像加速前缀不允许包含认证信息、查询参数或反斜杠".into());
+    }
+    let after_scheme = &trimmed["https://".len()..];
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+    if host.is_empty()
+        || !host.contains('.')
+        || host == "localhost"
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.starts_with('[')
+    {
+        return Err("镜像加速前缀必须使用有效的公网域名（不支持 localhost 或裸 IP）".into());
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Err("出于安全考虑，镜像加速前缀不支持直接使用 IP 地址".into());
     }
     let clean = trimmed.trim_end_matches('/');
     Ok(format!("{clean}/"))
@@ -216,6 +232,32 @@ pub fn set_update_mirror(prefix: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
+/// 规范化语言代码（目前支持 zh-CN 与 en）
+pub fn normalize_language(raw: &str) -> &'static str {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower == "en" || lower.starts_with("en-") || lower.starts_with("en_") {
+        "en"
+    } else {
+        "zh-CN"
+    }
+}
+
+/// 读取已持久化的界面语言（未设置时返回 None，由前端按系统语言自动判定）
+pub fn get_saved_language() -> Option<String> {
+    load_persisted_state()
+        .language
+        .map(|l| normalize_language(&l).to_string())
+}
+
+/// 持久化界面语言偏好
+pub fn save_language(lang: &str) -> Result<String, String> {
+    let normalized = normalize_language(lang).to_string();
+    let mut persisted = load_persisted_state();
+    persisted.language = Some(normalized.clone());
+    save_persisted_state(&persisted)?;
+    Ok(normalized)
+}
+
 /// 安全打开外部 GitHub 链接（严格限定 HeyoCode 白名单，杜绝命令注入）
 pub fn open_external_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
@@ -237,11 +279,16 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
 }
 
 pub fn is_allowed_external_url(url: &str) -> bool {
-    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control())
+        || url.contains("..")
+        || url.contains('\\')
+        || url.contains('"')
+    {
         return false;
     }
     url == GITHUB_AUTHOR_URL
-        || url.starts_with("https://github.com/HeyoCode/HeyoSync")
+        || url == GITHUB_REPO_URL
+        || url.starts_with("https://github.com/HeyoCode/HeyoSync/")
 }
 
 /// 解析语义化版本号 (major, minor, patch, pre_release)
@@ -440,8 +487,9 @@ fn verify_install_dir_writable(install_dir: &Path) -> Result<(), String> {
     }
 }
 
-/// 安全解压便携包至 staging 目录（拦截 Zip Slip 路径穿越）
+/// 安全解压便携包至 staging 目录（拦截 Zip Slip 路径穿越 + 128 MB 总解压上限防 Zip Bomb）
 fn extract_portable_zip_safely(zip_path: &Path, staging_dir: &Path) -> Result<(), String> {
+    const MAX_TOTAL_UNZIP_BYTES: u64 = 128 * 1024 * 1024;
     if staging_dir.exists() {
         let _ = fs::remove_dir_all(staging_dir);
     }
@@ -451,6 +499,7 @@ fn extract_portable_zip_safely(zip_path: &Path, staging_dir: &Path) -> Result<()
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("更新包不是有效的 ZIP 格式: {e}"))?;
 
+    let mut total_written: u64 = 0;
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
@@ -474,8 +523,16 @@ fn extract_portable_zip_safely(zip_path: &Path, staging_dir: &Path) -> Result<()
             }
             let mut outfile =
                 File::create(&out_path).map_err(|e| format!("写入解压文件失败: {e}"))?;
-            std::io::copy(&mut entry, &mut outfile)
+            let remaining = MAX_TOTAL_UNZIP_BYTES.saturating_sub(total_written);
+            let mut limited = std::io::Read::take(&mut entry, remaining + 1);
+            let written = std::io::copy(&mut limited, &mut outfile)
                 .map_err(|e| format!("解压更新文件内容失败: {e}"))?;
+            total_written = total_written.saturating_add(written);
+            if total_written > MAX_TOTAL_UNZIP_BYTES {
+                drop(outfile);
+                let _ = fs::remove_dir_all(staging_dir);
+                return Err("更新包解压体积超出安全上限（128 MB），已中止更新".into());
+            }
         }
     }
 
@@ -518,7 +575,8 @@ pub async fn download_and_prepare_update(
 
     let update_dir = data_root_dir().join("updates");
     fs::create_dir_all(&update_dir).map_err(|e| format!("创建更新缓存目录失败: {e}"))?;
-    let zip_path = update_dir.join(format!("HeyoSync-{}.zip", info.latest_version));
+    // 使用固定安全缓存文件名，彻底杜绝外部版本号字符串引发的路径穿越
+    let zip_path = update_dir.join("update-package.zip");
     let staging_dir = update_dir.join("staging");
 
     emit_progress(
@@ -535,21 +593,23 @@ pub async fn download_and_prepare_update(
 
     let client = build_http_client(180)?;
 
-    // 若 Release API 未附带 digest，先拉取官方/镜像 SHA256SUMS.txt 作为硬性校验基准
+    // 安全红线：SHA256SUMS.txt 作为校验信任锚，严禁走第三方镜像站，必须直连官方 GitHub 源！
     let expected_hash = match info.expected_sha256 {
         Some(h) => h,
         None => {
             let sums_url = info.sha256_sums_url.as_deref().ok_or_else(|| {
                 "当前 Release 缺少 SHA-256 校验信息，为保障安全已中止自动更新".to_string()
             })?;
-            let eff_sums_url = build_effective_download_url(sums_url, &mirror_prefix)?;
+            if !is_official_release_download_url(sums_url) {
+                return Err("SHA256SUMS.txt 地址不在官方 GitHub 白名单内，已中止自动更新".into());
+            }
             let sums_resp = client
-                .get(&eff_sums_url)
+                .get(sums_url)
                 .send()
                 .await
-                .map_err(|e| format!("获取 SHA256SUMS.txt 失败: {e}"))?;
+                .map_err(|e| format!("直连官方源获取 SHA256SUMS.txt 失败（为防篡改不走镜像），请手动下载: {e}"))?;
             if !sums_resp.status().is_success() {
-                return Err(format!("获取 SHA256SUMS.txt 返回 {}", sums_resp.status()));
+                return Err(format!("获取官方 SHA256SUMS.txt 返回 {}", sums_resp.status()));
             }
             let sums_text = sums_resp
                 .text()
@@ -663,28 +723,35 @@ $StagingDir = '{staging_dir}'
 $ZipPath = '{zip_path}'
 $BackupExe = "$CurrentExe.bak"
 
-for ($i = 0; $i -lt 40; $i++) {{
-    if (-not (Get-Process -Id $OldPid -ErrorAction SilentlyContinue)) {{ break }}
+$Exited = $false
+for ($i = 0; $i -lt 66; $i++) {{
+    if (-not (Get-Process -Id $OldPid -ErrorAction SilentlyContinue)) {{
+        $Exited = $true
+        break
+    }}
     Start-Sleep -Milliseconds 300
+}}
+if (-not $Exited) {{
+    throw "旧版 HeyoSync (PID $OldPid) 未在预期时间内退出，已取消覆盖"
 }}
 
 try {{
-    if (Test-Path $BackupExe) {{ Remove-Item -Force $BackupExe -ErrorAction SilentlyContinue }}
-    if (Test-Path $CurrentExe) {{ Move-Item -Force $CurrentExe $BackupExe }}
-    Copy-Item -Path "$StagingDir\*" -Destination $InstallDir -Recurse -Force
-    Remove-Item -Force $BackupExe -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $BackupExe) {{ Remove-Item -LiteralPath $BackupExe -Force -ErrorAction SilentlyContinue }}
+    if (Test-Path -LiteralPath $CurrentExe) {{ Move-Item -LiteralPath $CurrentExe -Destination $BackupExe -Force }}
+    Get-ChildItem -LiteralPath $StagingDir | Copy-Item -Destination $InstallDir -Recurse -Force
+    Remove-Item -LiteralPath $BackupExe -Force -ErrorAction SilentlyContinue
 }} catch {{
-    if ((Test-Path $BackupExe) -and (-not (Test-Path $CurrentExe))) {{
-        Move-Item -Force $BackupExe $CurrentExe -ErrorAction SilentlyContinue
+    if ((Test-Path -LiteralPath $BackupExe) -and (-not (Test-Path -LiteralPath $CurrentExe))) {{
+        Move-Item -LiteralPath $BackupExe -Destination $CurrentExe -Force -ErrorAction SilentlyContinue
     }}
     throw
 }}
 
 $LaunchExe = Join-Path $InstallDir 'HeyoSync.exe'
-if (-not (Test-Path $LaunchExe)) {{ $LaunchExe = $CurrentExe }}
+if (-not (Test-Path -LiteralPath $LaunchExe)) {{ $LaunchExe = $CurrentExe }}
 Start-Process -FilePath $LaunchExe -WorkingDirectory $InstallDir
-Remove-Item -Recurse -Force $StagingDir -ErrorAction SilentlyContinue
-Remove-Item -Force $ZipPath -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $StagingDir -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
 "#,
         old_pid = old_pid,
         install_dir = esc(install_dir),
@@ -693,7 +760,11 @@ Remove-Item -Force $ZipPath -ErrorAction SilentlyContinue
         zip_path = esc(zip_path),
     );
 
-    fs::write(&script_path, script.as_bytes())
+    // 显式写入 UTF-8 BOM，确保中文 Windows 下 PowerShell 5.1 正确解析中文路径
+    let mut bom_bytes = Vec::with_capacity(3 + script.len());
+    bom_bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    bom_bytes.extend_from_slice(script.as_bytes());
+    fs::write(&script_path, &bom_bytes)
         .map_err(|e| format!("写入更新替换脚本失败: {e}"))?;
 
     #[cfg(windows)]
@@ -742,6 +813,10 @@ mod tests {
         );
         assert!(normalize_mirror_prefix("http://gh-proxy.com/").is_err());
         assert!(normalize_mirror_prefix("https://evil.com/ a").is_err());
+        assert!(normalize_mirror_prefix("https://127.0.0.1/").is_err());
+        assert!(normalize_mirror_prefix("https://192.168.1.1/").is_err());
+        assert!(normalize_mirror_prefix("https://gh-proxy.com@evil.com/").is_err());
+        assert!(normalize_mirror_prefix("https://evil.com/?u=").is_err());
 
         let official =
             "https://github.com/HeyoCode/HeyoSync/releases/download/v0.1.0/HeyoSync-v0.1.0-win-x64-portable.zip";
@@ -762,6 +837,8 @@ mod tests {
         assert!(is_allowed_external_url("https://github.com/HeyoCode/HeyoSync"));
         assert!(is_allowed_external_url("https://github.com/HeyoCode/HeyoSync/releases"));
         assert!(is_allowed_external_url("https://github.com/HeyoCode"));
+        assert!(!is_allowed_external_url("https://github.com/HeyoCode/HeyoSyncEvil"));
+        assert!(!is_allowed_external_url("https://github.com/HeyoCode/HeyoSync.evil.com/phish"));
         assert!(!is_allowed_external_url("https://evil.com/phishing"));
         assert!(!is_allowed_external_url("https://github.com/HeyoCode/HeyoSync & calc.exe"));
     }

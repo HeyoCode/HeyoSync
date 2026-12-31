@@ -1,0 +1,252 @@
+<div align="center">
+
+<p>
+  <a href="README.md">English</a> | <strong>简体中文</strong>
+</p>
+
+<img src="docs/assets/hero-banner.jpg" alt="HeyoSync Hero Banner" width="100%" />
+
+<h1>HeyoSync</h1>
+
+<p>
+  <strong>打破 Miracast 无线局限 · 轻量、极速、原生超清的 Windows → 电视局域网投屏引擎</strong>
+</p>
+
+<p>
+  有线连有线 · 有线连无线 · 无线连无线 —— 同一局域网即可秒连 4K 大屏，兼顾「免装即投」与「原生超低延迟」
+</p>
+
+<p>
+  <a href="https://github.com/HeyoCode/HeyoSync/releases/latest"><img src="https://img.shields.io/github/v/release/HeyoCode/HeyoSync?style=flat-square&label=Release&color=0071E3" alt="Latest Release" /></a>
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64)-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11" />
+  <img src="https://img.shields.io/badge/Core-Rust%20%2B%20Tauri%20v2-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust + Tauri v2" />
+  <img src="https://img.shields.io/badge/UI-React%2019%20%2B%20GSAP%203-61DAFB?style=flat-square&logo=react&logoColor=black" alt="React 19 + GSAP 3" />
+  <img src="https://img.shields.io/badge/TV%20Receiver-Android%205.0%2B%20(Kotlin)-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android TV 5.0+" />
+  <img src="https://img.shields.io/badge/Portable%20ZIP-3.76%20MB-2EA44F?style=flat-square" alt="Portable ZIP 3.76 MB" />
+  <img src="https://img.shields.io/badge/TV%20APK-1.01%20MB-2EA44F?style=flat-square" alt="TV APK 1.01 MB" />
+  <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" />
+</p>
+
+<p>
+  <a href="#-立即下载"><strong>📦 立即下载</strong></a> •
+  <a href="#-核心特性">核心特性</a> •
+  <a href="#-对比-miracast">对比 Miracast</a> •
+  <a href="#-系统架构与协议">系统架构</a> •
+  <a href="#-快速上手">快速上手</a> •
+  <a href="#-从源码构建">从源码构建</a> •
+  <a href="docs/user-guide.md">使用与排障指南</a>
+</p>
+
+</div>
+
+---
+
+## 🎯 为什么做 HeyoSync？
+
+Windows 内置的 **Miracast** 强依赖电脑和电视的 Wi-Fi Direct 无线直连——台式机插网线、电视插千兆网口、或者跨越路由器有线/无线混合组网时根本无法使用；而市面上常见的投屏软件又往往臃肿（上百 MB）、充斥广告、强迫电视端装包或限制画质。
+
+**HeyoSync** 用 **Rust 原生音视频引擎 + Tauri v2 轻量外壳 + Kotlin Android TV 接收端** 从零构建，做到：
+- **极小体积**：完整绿色便携包（含桌面端与内嵌双 ABI 电视 APK）仅 **`3.76 MB`**，电视端 APK 仅 **`1.01 MB`**；
+- **极低开销**：《灵动空间》极简悬浮窗设计，关窗自动销毁 WebView2 进程，以 **`< 35 MB`** 内存静默驻留系统托盘；
+- **全能兼容**：支持免装 DLNA 原画推片、免装网页码跨端实时投屏，也提供功能更强的原生 Android TV 接收端，并支持电脑端 **纯 Rust 零依赖 ADB 一键远程安装**；
+- **双语联动**：内置 **简体中文 / English** 一键切换，且 **Android TV 接收端与网页端会根据正在连接的电脑端语言自动免重启热切换**（连首次 4 位 PIN 配对弹窗都同步生效）。
+
+---
+
+## ✨ 核心特性
+
+<div align="center">
+  <img src="docs/assets/feature-showcase.jpg" alt="HeyoSync 三通道投屏特性" width="100%" />
+</div>
+
+### 1. 🖥️ 实时投画面 · 原生 2K/4K 点对点超清
+- **点对点零缩放直通**：按电视硬件解码器真实上限（`MediaCodecList` 动态上报）协商分辨率，支持 **`2560×1440` / `3840×2160` 1:1 无损直通**，单像素文字笔画 100% 锐利保留；跨尺寸自动启用整数定点双线性抗锯齿缩放。
+- **硬件编码 + 峰值受限 VBR**：基于 Windows Media Foundation 调用 NVIDIA / Intel / AMD 硬件 H.264 High Profile（8×8 DCT）编码，提供 **原生超清（30fps, 22~30 Mbps）**、**原生 60帧（26 Mbps）** 与 **720p 省流** 三档切换。
+- **Win11 HDR 64KB LUT 自动校准**：实时将 HDR10 / 浮点桌面色调映射为干净通透的 SDR，彻底消除 HDR 投屏发灰、过曝问题。
+- **隐私演示与双层防回声**：
+  - 支持 **单窗口隐私投屏**（隐藏系统黄框、聊天弹窗不穿帮）与 **一键黑屏遮罩幕布**；
+  - 优先采用 Windows 原生免驱进程回环截获 + 物理扬声器软静音实现 **「仅电视声」**，并内置 **三级防电脑失声自愈机制**（异常断电/强杀后重启自动还原默认音频设备）。
+
+### 2. 🎬 影院级推影片 · 60GB 4K Remux 丝滑直推
+- **免装 DLNA 原画直推**：拖入本地 4K MP4 / MKV 即可通过高吞吐 HTTP Range 服务秒推电视，自动识别并挂载同目录 `.srt / .ass / .vtt` 外挂字幕。
+- **原生 TV 端 Media3 增强播放**：安装 HeyoSync TV 后自动切换 Jetpack Media3 引擎，支持多音轨切换、倍速、精准进度控制与遥控器快进回传。
+- **按需 GPU 兼容转码与首包门控**：针对高码率 4K HDR / TrueHD / DTS 等老旧电视不兼容片源，自动探测并调度本机 FFmpeg GPU（`CUDA / NVENC` 等）兼容转码；内置 HTTP 响应前 **首包 `0x47` 同步门控**，硬件管线不兼容时毫秒级无感回退，拒绝黑屏与无限缓冲。
+
+### 3. 🌐 网页码极速端 · 跨系统零安装
+- 无需在电视、平板、投影仪或另一台电脑上安装任何软件，扫码或输入局域网短链即可通过浏览器 **WebSocket + fMP4 (MSE)** 低延迟全屏有声观看。
+- 内置离线 SVG 二维码生成、一次性动态 Token 与跨站防劫持校验（CSWSH 防护），停投即刻销毁链接返回 `404`。
+
+### 4. ⚡ 纯 Rust 双协议 ADB 远程一键装端
+- 电脑端无需预先安装任何 `adb.exe` 工具，内置纯 Rust 实现的双协议 ADB 客户端：
+  - **传统 `5555` 模式**：RSA 公私钥自动生成与持久化，兼容小米、海信、TCL、索尼、当贝等绝大多数安卓电视（最低支持 **Android 5.0 / API 21**）；
+  - **Android 11+ / Google TV 无线调试**：完整纯 Rust 实现 **TLS 1.3 + SPAKE2** `6` 位配对码协议，一次性完成配对、推送安装与自动拉起。
+- **安全信任白名单**：电视接收端首次连接弹出 **4 位随机 PIN 配对码**（亦可用遥控器直接点「允许并永久信任」），拒绝局域网陌生设备误投。
+
+### 5. 🛡️ 智能网卡过滤、多语言联动与安全在线更新
+- 自动识别并剔除 **WSL / Hyper-V / Docker / VMware / Clash VPN** 等虚拟网卡，精准锁定真实物理局域网网卡，内置 6 项并发一键排查与端口毫秒级避让。
+- **自动检查更新 + 镜像加速**：启动自动检查新版本并提示，支持直连 GitHub 官方源、3 个精选加速镜像及自定义 HTTPS 镜像前缀，下载后强制 **SHA-256 逐字节校验** 并自动热替换重启。
+- **全端中英双语自动跟随**：电脑端切换语言后，托盘菜单与正在连接的电视端即时热刷新，不断流、不重启。
+
+---
+
+## 🆚 对比 Miracast
+
+| 能力维度 | Windows Miracast | **HeyoSync** |
+| :--- | :---: | :---: |
+| **有线网口互通（有线↔有线 / 有线↔无线）** | ❌ 仅限 Wi-Fi Direct 无线直连 | ✅ **同局域网任意有线/无线拓扑全互通** |
+| **原生 2K / 4K 高码率清晰度** | ⚠️ 易掉帧糊屏，抗干扰差 | ✅ **1:1 点对点直通 + High Profile 22~30 Mbps** |
+| **Win11 HDR 桌面色彩校准** | ❌ 常见发灰 / 过曝 | ✅ **64KB 查表 LUT 实时防发灰校准** |
+| **本地 60GB 4K Remux 推片与外挂字幕** | ❌ 只能镜像重编码，耗电卡顿 | ✅ **HTTP 原画直推 + 按需 GPU 兼容转码 + 字幕** |
+| **单窗口隐私投屏（防聊天弹窗穿帮）** | ❌ 仅支持整屏复制/扩展 | ✅ **单窗口隐私采集 + 一键黑屏遮罩** |
+| **无接收端免装投屏** | ⚠️ 需电视支持 Miracast | ✅ **DLNA 推片 + 浏览器网页码双免装通道** |
+| **电视端一键远程部署（无 U 盘）** | — | ✅ **纯 Rust 5555 & Android 11+ ADB 远程装端** |
+| **全端双语自动跟随（PC → TV）** | — | ✅ **中/英实时热切换，不断流、不重启** |
+| **体量与后台资源占用** | 系统内置 | ✅ **便携包 `3.77 MB` · TV APK `1.01 MB` · 托盘 `< 35 MB`** |
+
+---
+
+## 🏛️ 系统架构与协议
+
+HeyoSync 采用清晰的 **Rust Workspace 多 Crate 分层架构**，所有核心音视频、发现、流控与 ADB 协议均沉淀为独立可测试模块：
+
+```mermaid
+flowchart LR
+    subgraph Win["Windows 桌面端 · HeyoSync Desktop (Rust + Tauri v2 + React 19)"]
+        UI["灵动空间 UI (GSAP 3 + 双语 i18n)<br/>关窗销毁 WebView2 驻留托盘"]
+        DISC["heyosync-discovery<br/>SSDP + mDNS + 虚拟网卡过滤"]
+        CAP["heyosync-capture & codec<br/>DXGI/WGC + HDR LUT<br/>WASAPI 防回声 + MF H.264/AAC"]
+        DLNA["heyosync-dlna<br/>HTTP Range + 字幕匹配<br/>FFmpeg GPU 首包门控转码"]
+        STREAM["heyosync-stream<br/>TCP 19840/19841 极速推流<br/>WebSocket-fMP4 网页端"]
+        ADB["heyosync-adb<br/>纯 Rust 5555 RSA &<br/>Android 11+ TLS/SPAKE2"]
+    end
+
+    subgraph TV["局域网大屏接收端（三通道自适应）"]
+        TVAPP["HeyoSync TV (Android 5.0+)<br/>MediaCodec 4K VPP + Media3<br/>1.01 MB · 自动跟随电脑语言"]
+        DMR["任意品牌电视原生 DLNA<br/>零安装即推即播"]
+        WEB["任意电视/平板/投影浏览器<br/>一次性短链 MSE 极速播放"]
+    end
+
+    UI --> DISC
+    UI --> CAP
+    UI --> DLNA
+    UI --> ADB
+    CAP --> STREAM
+    STREAM -->|"TCP 19840/19841<br/>原生 2K/4K + 语言热同步"| TVAPP
+    STREAM -->|"WS-fMP4<br/>一次性 Token"| WEB
+    DLNA -->|"HTTP Range / TS<br/>4K 原画或 GPU 转码"| TVAPP
+    DLNA -->|"UPnP SOAP + DIDL"| DMR
+    ADB -.->|"无 U 盘远程推送安装<br/>与开投自动唤醒"| TVAPP
+```
+
+### 端口与体积门禁基线
+
+| 项目 | 规格 / 实测数值 |
+| :--- | :--- |
+| **绿色便携发行包**（含桌面端 + 内嵌 TV APK） | **`3.76 MB`**（硬性门禁 `≤ 28 MB`） |
+| **Android TV 接收端 APK**（`armeabi-v7a` + `arm64-v8a` + R8） | **`1.01 MB`**（硬性门禁 `≤ 14 MB`，`minSdk = 21`） |
+| **桌面前端静态产物**（React 19 + GSAP + 15 品牌离线 SVG + 双语） | **`~422 KB`**（硬性门禁 `< 500 KB`） |
+| **核心服务端口段**（占用自动毫秒级避让） | TV 控制/数据 `19840 / 19841` · 影片 `19850~19869` · 网页端 `19870~19889` · DLNA 实时流 `19890~19909` |
+
+---
+
+## 📦 立即下载
+
+前往 **[GitHub Releases 最新版本页面](https://github.com/HeyoCode/HeyoSync/releases/latest)**，或直接点击下方链接下载免安装绿色发行包：
+
+| 发行文件 | 体积 | 适用环境与说明 | 直接下载 |
+| :--- | :---: | :--- | :---: |
+| **Windows 绿色便携包（推荐）** | `3.77 MB` | Windows 10/11 (x64)，解压即用；已内嵌电视端 APK，支持电脑端 ADB 一键装端 | [**下载 Portable ZIP**](https://github.com/HeyoCode/HeyoSync/releases/download/v0.1.2/HeyoSync-v0.1.2-win-x64-portable.zip) |
+| **Android TV 独立接收端** | `1.01 MB` | Android 5.0+（`armeabi-v7a` + `arm64-v8a`），供未开启 ADB 时 U 盘手动安装 | [**下载 TV APK**](https://github.com/HeyoCode/HeyoSync/releases/download/v0.1.2/HeyoSync-TV-v0.1.2.apk) |
+| **SHA-256 校验清单** | `277 B` | 用于核验下载包完整性 | [**查看 SHA256SUMS.txt**](https://github.com/HeyoCode/HeyoSync/releases/download/v0.1.2/SHA256SUMS.txt) |
+
+---
+
+## 🚀 快速上手
+
+1. **启动桌面端**：运行便携包中的 `HeyoSync.exe`；若首次出现防火墙提示条，点击 **「一键放行」**（仅放行专用/域网络入站）。
+2. **选择局域网电视**：顶部「灵动胶囊」会自动扫描同网段电视（自动匹配小米、海信、TCL、索尼、LG、三星、创维等 15+ 品牌图标）；若路由器屏蔽组播，可在下拉底部输入电视 IP 直接添加。
+3. **按需选择投屏模式**：
+   - **推影片**：将本地电影直接拖入窗口即可原画直推；大体积高规格影片可一键切换「兼容转码」；
+   - **投画面**：选定整屏或单个窗口，按需开启「仅电视声」防回声或「黑屏遮罩」，点击即可投出原生 2K/4K 超清画面；
+   - **网页码**：用电视/平板浏览器打开一次性局域网短链即可免装观看；
+   - **装电视端（可选推荐）**：点击顶栏右侧 **⚡ 闪电图标**，通过传统 `5555` 或 Android 11+ `6` 位配对码一键安装并拉起 `HeyoSync TV`，解锁原生 2K/4K 超低延迟、Media3 增强播放与多语言自动跟随。
+
+> 更多主流电视开启网络 ADB 教程、端口冲突排查与防失声急救说明，请查阅完整文档：[使用、端口排查与主流电视 ADB 开启指南](docs/user-guide.md)。
+
+---
+
+## 🛠️ 从源码构建
+
+### 环境要求
+- **Windows 10 / 11 (x64)** + Visual Studio Build Tools（MSVC C++ 工具链）
+- **Rust** `stable-x86_64-pc-windows-msvc`
+- **Node.js** `20+` 与 **pnpm** `10+`
+- **JDK 17 / 21** + **Android SDK**（构建 `apps/tv-android` APK 所需；如需自定义 Gradle 路径可设置环境变量 `HEYOSYNC_GRADLE_BIN`）
+- **可选**：将 `ffmpeg.exe` / `ffprobe.exe` 加入 `PATH`（用于大体积非标影片按需 GPU 兼容转码）
+
+### 常用开发与发布命令
+
+```powershell
+# 1. 安装前端依赖
+pnpm install
+
+# 2. 运行全量 Rust Workspace 单元测试
+cargo test --workspace
+
+# 3. 启动桌面端开发调试模式（热更新）
+pnpm dev:desktop
+
+# 4. 一键执行完整发布流水线（构建 TV APK -> 全量单测 -> 前端构建 -> Release 编译 -> 组装绿色便携 ZIP + SHA-256 校验）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release-windows.ps1
+```
+
+<details>
+<summary><strong>📂 查看完整仓库目录结构</strong></summary>
+
+```text
+HeyoSync/
+├── apps/
+│   ├── desktop/                    # Tauri v2 + React 19 + GSAP 3 桌面端（《灵动空间》双语 UI）
+│   │   ├── src/                    # 前端视图、组件、i18n 双语引擎、15 品牌离线 SVG 库
+│   │   └── src-tauri/              # Tauri Rust 桥接、防火墙、6 项并发体检、在线更新与托盘
+│   └── tv-android/                 # Kotlin Android TV 接收端（minSdk 21, MediaCodec 4K VPP + Media3 + 自动跟随语言）
+├── crates/
+│   ├── heyosync-core/              # 领域模型、端口避让、协议定义、脱敏诊断日志
+│   ├── heyosync-discovery/         # SSDP / mDNS 发现、物理网卡智能筛选、电视品牌识别
+│   ├── heyosync-capture/           # DXGI/WGC 采集、1:1/双线性缩放、HDR LUT、WASAPI 防回声与自愈
+│   ├── heyosync-codec/             # Media Foundation H.264 High Profile / AAC 硬编与画质协商
+│   ├── heyosync-dlna/              # UPnP SOAP、DIDL-Lite、HTTP Range、FFmpeg GPU 首包门控转码
+│   ├── heyosync-stream/            # TCP 19840/19841 原生流、PIN 信任会话、WS-fMP4 网页端、流控
+│   └── heyosync-adb/               # 纯 Rust 5555 RSA & Android 11+ TLS 1.3/SPAKE2 远程装端引擎
+├── docs/
+│   ├── assets/                     # README 视觉素材
+│   ├── protocols/heyosync-v1.md    # HeyoSync v1 局域网传输与控制协议规范
+│   └── user-guide.md               # 使用、端口排查与主流电视 ADB 开启指南
+├── drivers/virtual-audio/          # 合规虚拟声卡适配说明（不捆绑闭源第三方驱动）
+├── scripts/                        # TV APK 构建、品牌 SVG 生成、一键发布与红线门禁脚本
+├── THIRD_PARTY_NOTICES.md          # 第三方开源组件与合规声明
+└── LICENSE                         # MIT License
+```
+
+</details>
+
+---
+
+## 📜 开源协议与合规声明
+
+- 本项目本体基于 **[MIT License](LICENSE)** 开源发布。
+- **虚拟声卡合规红线**：HeyoSync 不包含、不捆绑、不静默下载任何闭源第三方虚拟声卡驱动；优先使用 Windows 原生免驱进程回环截获方案。
+- **在线更新安全红线**：桌面端内置在线更新引擎，支持直连 GitHub 官方源、3 个精选国内加速镜像与自定义 HTTPS 镜像前缀，下载后强制执行 **SHA-256 逐字节完整性校验** 与热替换回滚保护。
+- 完整的第三方组件许可、Media3 LGPL 音频扩展重编脚本与商标归属声明详见 **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)**。
+- 传输层与控制信令细节详见 **[HeyoSync v1 协议规范](docs/protocols/heyosync-v1.md)**。
+
+---
+
+## 👨‍💻 作者与社区
+
+- **作者**：**Heyo**（[@HeyoCode](https://github.com/HeyoCode)）
+- **GitHub 主页**：[https://github.com/HeyoCode/HeyoSync](https://github.com/HeyoCode/HeyoSync)
+- **版本发布**：[GitHub Releases](https://github.com/HeyoCode/HeyoSync/releases)
+- **问题反馈与建议**：[GitHub Issues](https://github.com/HeyoCode/HeyoSync/issues)
+
+如果 HeyoSync 帮你解决了局域网有线/无线投屏的痛点，欢迎点一颗 ⭐ **Star** 支持！

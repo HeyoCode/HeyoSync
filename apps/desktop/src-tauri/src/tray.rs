@@ -47,18 +47,66 @@ pub fn attach_destroy_on_close(win: &tauri::WebviewWindow) {
     });
 }
 
-/// 初始化系统托盘与急救菜单
-pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
-    let open_item = MenuItem::with_id(app, "open", "打开 HeyoSync 主窗口", true, None::<&str>)?;
-    let about_item = MenuItem::with_id(app, "about", "关于与检查更新", true, None::<&str>)?;
-    let recover_item = MenuItem::with_id(app, "recover_audio", "一键恢复电脑默认声音", true, None::<&str>)?;
+fn build_tray_menu(app: &AppHandle, lang: &str) -> tauri::Result<Menu<tauri::Wry>> {
+    let is_en = lang.eq_ignore_ascii_case("en");
+    let open_item = MenuItem::with_id(
+        app,
+        "open",
+        if is_en { "Open HeyoSync" } else { "打开 HeyoSync 主窗口" },
+        true,
+        None::<&str>,
+    )?;
+    let about_item = MenuItem::with_id(
+        app,
+        "about",
+        if is_en { "About & Check Updates" } else { "关于与检查更新" },
+        true,
+        None::<&str>,
+    )?;
+    let recover_item = MenuItem::with_id(
+        app,
+        "recover_audio",
+        if is_en { "Restore PC Default Audio" } else { "一键恢复电脑默认声音" },
+        true,
+        None::<&str>,
+    )?;
     let sep = PredefinedMenuItem::separator(app)?;
-    let quit_item = MenuItem::with_id(app, "quit", "退出 HeyoSync", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(
+        app,
+        "quit",
+        if is_en { "Quit HeyoSync" } else { "退出 HeyoSync" },
+        true,
+        None::<&str>,
+    )?;
+    Menu::with_items(app, &[&open_item, &about_item, &recover_item, &sep, &quit_item])
+}
 
-    let menu = Menu::with_items(app, &[&open_item, &about_item, &recover_item, &sep, &quit_item])?;
+/// 切换界面语言时动态刷新托盘菜单与悬停提示
+pub fn update_tray_language(app: &AppHandle, lang: &str) {
+    let is_en = lang.eq_ignore_ascii_case("en");
+    if let Some(tray) = app.tray_by_id("heyosync-tray") {
+        if let Ok(menu) = build_tray_menu(app, lang) {
+            let _ = tray.set_menu(Some(menu));
+        }
+        let _ = tray.set_tooltip(Some(if is_en {
+            "HeyoSync · LAN Screen Casting"
+        } else {
+            "HeyoSync · 局域网投屏"
+        }));
+    }
+}
+
+/// 初始化系统托盘与急救菜单
+pub fn setup_tray(app: &AppHandle, lang: &str) -> tauri::Result<()> {
+    let menu = build_tray_menu(app, lang)?;
+    let is_en = lang.eq_ignore_ascii_case("en");
 
     let mut builder = TrayIconBuilder::with_id("heyosync-tray")
-        .tooltip("HeyoSync · 局域网投屏")
+        .tooltip(if is_en {
+            "HeyoSync · LAN Screen Casting"
+        } else {
+            "HeyoSync · 局域网投屏"
+        })
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {

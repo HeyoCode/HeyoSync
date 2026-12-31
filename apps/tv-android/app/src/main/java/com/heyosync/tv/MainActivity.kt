@@ -45,6 +45,8 @@ class MainActivity : Activity(), StreamServer.Listener {
 
     private lateinit var surfaceView: SurfaceView
     private lateinit var blackCurtain: LinearLayout
+    private lateinit var curtainTitle: TextView
+    private lateinit var curtainSubtitle: TextView
     private lateinit var playerView: PlayerView
     private lateinit var mediaStatusOverlay: LinearLayout
     private lateinit var mediaStatusTitle: TextView
@@ -58,6 +60,12 @@ class MainActivity : Activity(), StreamServer.Listener {
     private lateinit var pinCodeText: TextView
     private lateinit var pinAllowBtn: Button
     private lateinit var pinRejectBtn: Button
+
+    @Volatile private var connectedClientName: String? = null
+    @Volatile private var pendingPinClientName: String? = null
+    @Volatile private var lastMediaState: String? = null
+    @Volatile private var lastMediaPct: Int = 0
+    @Volatile private var lastMediaErr: String? = null
 
     private class ActiveLiveSpec(
         val width: Int,
@@ -83,22 +91,26 @@ class MainActivity : Activity(), StreamServer.Listener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        TvI18n.init(this)
 
         trustStore = TrustStore(this)
         discovery = DiscoveryBroadcaster(this)
         mediaController = DirectMediaController(this) { state, pct, errMsg ->
             mainHandler.post {
+                lastMediaState = state
+                lastMediaPct = pct
+                lastMediaErr = errMsg
                 if (!inMediaMode) return@post
                 when (state) {
                     "BUFFERING" -> {
-                        mediaStatusTitle.text = if (pct > 0) "正在缓冲影片… $pct%" else "正在连接并缓冲影片…"
-                        mediaStatusDetail.text = "超大原盘首次加载可能需要数秒；如持续缓冲可在电脑端切换「兼容转码」"
+                        mediaStatusTitle.text = TvI18n.bufferingTitle(pct)
+                        mediaStatusDetail.text = TvI18n.bufferingDetail()
                         mediaStatusOverlay.visibility = View.VISIBLE
                         mediaStatusOverlay.bringToFront()
                     }
                     "ERROR" -> {
-                        mediaStatusTitle.text = "无法直接播放该影片"
-                        mediaStatusDetail.text = errMsg ?: "电视端解码失败，请在电脑端切换「兼容转码」"
+                        mediaStatusTitle.text = TvI18n.mediaErrorTitle()
+                        mediaStatusDetail.text = errMsg ?: TvI18n.mediaErrorFallback()
                         mediaStatusOverlay.visibility = View.VISIBLE
                         mediaStatusOverlay.bringToFront()
                     }
@@ -110,7 +122,7 @@ class MainActivity : Activity(), StreamServer.Listener {
         }
 
         setContentView(buildTvUi())
-        refreshStandbyLabels()
+        applyLanguage()
 
         discovery.start()
         streamServer = StreamServer(
@@ -239,18 +251,20 @@ class MainActivity : Activity(), StreamServer.Listener {
             gravity = Gravity.CENTER
             setBackgroundColor(Color.parseColor("#060709"))
             visibility = View.GONE
-            addView(TextView(this@MainActivity).apply {
-                text = "已开启黑屏遮罩"
+            curtainTitle = TextView(this@MainActivity).apply {
+                text = TvI18n.curtainTitle()
                 textSize = 28f
                 setTextColor(Color.parseColor("#E2E8F0"))
                 typeface = Typeface.DEFAULT_BOLD
-            })
-            addView(TextView(this@MainActivity).apply {
-                text = "电脑端恢复画面后自动继续"
+            }
+            curtainSubtitle = TextView(this@MainActivity).apply {
+                text = TvI18n.curtainSubtitle()
                 textSize = 16f
                 setTextColor(Color.parseColor("#64748B"))
                 setPadding(0, dp(10), 0, 0)
-            })
+            }
+            addView(curtainTitle)
+            addView(curtainSubtitle)
         }
         root.addView(blackCurtain, FrameLayout.LayoutParams(-1, -1))
 
@@ -269,7 +283,7 @@ class MainActivity : Activity(), StreamServer.Listener {
                 typeface = Typeface.DEFAULT_BOLD
             }
             hudHint = TextView(this@MainActivity).apply {
-                text = "确认键暂停/继续 · 左右键快进/后退 15 秒 · 返回键退出"
+                text = TvI18n.hudHint()
                 textSize = 14f
                 setTextColor(Color.parseColor("#94A3B8"))
                 setPadding(0, dp(6), 0, 0)
@@ -381,10 +395,10 @@ class MainActivity : Activity(), StreamServer.Listener {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER
                 }
-                pinAllowBtn = makeTvButton("允许并永久信任", primary = true).apply {
+                pinAllowBtn = makeTvButton(TvI18n.pinAllow(), primary = true).apply {
                     setOnClickListener { pendingApproveAction?.invoke() }
                 }
-                pinRejectBtn = makeTvButton("拒绝").apply {
+                pinRejectBtn = makeTvButton(TvI18n.pinReject()).apply {
                     setOnClickListener { pendingRejectAction?.invoke() }
                 }
                 row.addView(pinAllowBtn, LinearLayout.LayoutParams(-2, dp(48)).apply { rightMargin = dp(16) })
@@ -423,14 +437,42 @@ class MainActivity : Activity(), StreamServer.Listener {
         }
     }
 
+    private fun applyLanguage() {
+        curtainTitle.text = TvI18n.curtainTitle()
+        curtainSubtitle.text = TvI18n.curtainSubtitle()
+        hudHint.text = TvI18n.hudHint()
+        pinAllowBtn.text = TvI18n.pinAllow()
+        pinRejectBtn.text = TvI18n.pinReject()
+        pendingPinClientName?.let {
+            pinClientText.text = TvI18n.pinChallengeText(it)
+        }
+        if (inMediaMode && mediaStatusOverlay.visibility == View.VISIBLE) {
+            when (lastMediaState) {
+                "BUFFERING" -> {
+                    mediaStatusTitle.text = TvI18n.bufferingTitle(lastMediaPct)
+                    mediaStatusDetail.text = TvI18n.bufferingDetail()
+                }
+                "ERROR" -> {
+                    mediaStatusTitle.text = TvI18n.mediaErrorTitle()
+                    mediaStatusDetail.text = lastMediaErr ?: TvI18n.mediaErrorFallback()
+                }
+            }
+        }
+        refreshStandbyLabels()
+    }
+
     private fun refreshStandbyLabels() {
         val ip = DiscoveryBroadcaster.findBestLocalIpv4()
-        val extLabel = if (mediaController.ffmpegAudioAvailable) "DTS/AC3 扩展已就绪" else "硬解待命"
         ipLine.text = "${discovery.deviceDisplayName}  ·  $ip  ·  v${discovery.appVersionName}"
-        statusLine.text = "等待电脑端连接（TCP ${StreamServer.CONTROL_PORT}） · $extLabel · 按返回键退出不驻留后台"
-        pinBtn.text = if (trustStore.requirePinForNewClient) "陌生设备 PIN：已开启" else "陌生设备 PIN：已关闭"
-        bootBtn.text = if (trustStore.autoStartOnBoot) "开机进待机页：已开启" else "开机进待机页：已关闭"
-        clearTrustBtn.text = "已信任电脑 (${trustStore.trustedCount()}) · 清空"
+        val client = connectedClientName
+        statusLine.text = if (!client.isNullOrBlank()) {
+            TvI18n.connectedStatus(client)
+        } else {
+            TvI18n.standbyStatus(StreamServer.CONTROL_PORT, mediaController.ffmpegAudioAvailable)
+        }
+        pinBtn.text = TvI18n.pinBtnLabel(trustStore.requirePinForNewClient)
+        bootBtn.text = TvI18n.bootBtnLabel(trustStore.autoStartOnBoot)
+        clearTrustBtn.text = TvI18n.clearTrustBtnLabel(trustStore.trustedCount())
     }
 
     private fun showHudTemporarily() {
@@ -441,6 +483,26 @@ class MainActivity : Activity(), StreamServer.Listener {
 
     // === StreamServer.Listener 回调 ===
 
+    override fun onLanguageChanged(lang: String, persist: Boolean) {
+        if (persist) {
+            TvI18n.setLanguage(this, lang)
+        } else {
+            TvI18n.previewLanguage(lang)
+        }
+        mainHandler.post {
+            if (isFinishing || isDestroyed) return@post
+            applyLanguage()
+        }
+    }
+
+    override fun onLanguageRevert() {
+        TvI18n.revertPreview()
+        mainHandler.post {
+            if (isFinishing || isDestroyed) return@post
+            applyLanguage()
+        }
+    }
+
     override fun onPinChallenge(
         clientName: String,
         pin: String,
@@ -448,10 +510,13 @@ class MainActivity : Activity(), StreamServer.Listener {
         onRemoteReject: () -> Unit
     ) {
         mainHandler.post {
+            pendingPinClientName = clientName
             pendingApproveAction = onRemoteApprove
             pendingRejectAction = onRemoteReject
-            pinClientText.text = "新电脑「$clientName」请求投屏，可在电脑输入配对码或直接允许"
+            pinClientText.text = TvI18n.pinChallengeText(clientName)
             pinCodeText.text = pin
+            pinAllowBtn.text = TvI18n.pinAllow()
+            pinRejectBtn.text = TvI18n.pinReject()
             pinOverlay.visibility = View.VISIBLE
             pinOverlay.bringToFront()
             pinAllowBtn.requestFocus()
@@ -460,14 +525,16 @@ class MainActivity : Activity(), StreamServer.Listener {
 
     override fun onPinDismiss() {
         mainHandler.post {
+            pendingPinClientName = null
             pinOverlay.visibility = View.GONE
             refreshStandbyLabels()
         }
     }
 
     override fun onClientConnected(clientName: String) {
+        connectedClientName = clientName
         mainHandler.post {
-            statusLine.text = "已连接电脑：$clientName"
+            statusLine.text = TvI18n.connectedStatus(clientName)
         }
     }
 
@@ -536,9 +603,11 @@ class MainActivity : Activity(), StreamServer.Listener {
 
     override fun onStreamStop() {
         activeLiveSpec = null
+        connectedClientName = null
         videoDecoder.stop()
         audioPlayer.stop()
         mainHandler.post {
+            if (isFinishing || isDestroyed) return@post
             mediaController.stop()
             inMediaMode = false
             inLiveMode = false

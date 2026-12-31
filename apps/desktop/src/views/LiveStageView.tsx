@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import gsap from 'gsap';
+import { useI18n } from '../i18n';
 import type { AudioRouteMode, LiveSessionDto } from '../types/ipc';
 
 interface LiveStageViewProps {
@@ -19,12 +20,6 @@ interface LiveStageViewProps {
   onStop: () => void;
 }
 
-const AUDIO_SHORT: Record<AudioRouteMode, string> = {
-  'tv-only': '仅电视声',
-  both: '双端发声',
-  'pc-only': '电视静音',
-};
-
 export function LiveStageView({
   session,
   previewUrl,
@@ -41,6 +36,7 @@ export function LiveStageView({
   onOpenAdb,
   onStop,
 }: LiveStageViewProps) {
+  const { bi, isEn } = useI18n();
   const rootRef = useRef<HTMLElement>(null);
   const curtainRef = useRef<HTMLDivElement>(null);
 
@@ -82,13 +78,24 @@ export function LiveStageView({
       ? `${session.encodeWidth}×${session.encodeHeight}`
       : null;
 
+  const audioLabel =
+    audioMode === 'tv-only'
+      ? bi('仅电视声', 'TV Only')
+      : audioMode === 'both'
+        ? bi('双端发声', 'Both')
+        : bi('电视静音', 'TV Muted');
+
   const metricsLabel = [
     resLabel,
-    session.tvConnectedName ? `TV 直连` : session.isHardware ? '硬编' : '软编',
+    session.tvConnectedName
+      ? bi('TV 直连', 'TV Direct')
+      : session.isHardware
+        ? bi('硬编', 'HW Enc')
+        : bi('软编', 'SW Enc'),
     latencyMs ? `${latencyMs} ms` : null,
     fps ? `${fps} fps` : null,
     bitrateMbps !== null ? `${bitrateMbps.toFixed(1)} Mbps` : null,
-    !session.tvConnectedName ? `${webViewers} 端在线` : null,
+    !session.tvConnectedName ? (isEn ? `${webViewers} viewers` : `${webViewers} 端在线`) : null,
   ]
     .filter(Boolean)
     .join(' · ');
@@ -96,17 +103,20 @@ export function LiveStageView({
   const tvOutdated =
     session.tvVersionCode !== undefined &&
     session.tvVersionCode !== null &&
-    session.tvVersionCode < 5;
+    session.tvVersionCode < 6;
 
   return (
     <section className="substage" ref={rootRef}>
       {tvOutdated && (
         <div className="cinema-hint-bar">
           <span className="cinema-hint-text">
-            建议一键升级电视端至 v0.1.4，立即解锁 2560×1440 / 4K 原生点对点超清直出
+            {bi(
+              '建议一键升级电视端至 v0.1.5，解锁 2K/4K 点对点超清与多语言自动跟随',
+              'Upgrade HeyoSync TV to v0.1.5 to unlock native 2K/4K & automatic language sync',
+            )}
           </span>
           <button type="button" className="diag-mini-btn" onClick={onOpenAdb}>
-            一键升级
+            {bi('一键升级', 'Upgrade')}
           </button>
         </div>
       )}
@@ -114,7 +124,7 @@ export function LiveStageView({
         {previewUrl && (
           <img
             src={previewUrl}
-            alt="实时投屏轻量预览"
+            alt={bi('实时投屏轻量预览', 'Live cast preview')}
             className="live-preview-img"
             draggable={false}
           />
@@ -128,7 +138,10 @@ export function LiveStageView({
             </span>
             <span
               className="glass-tag num"
-              data-tip={`编码器：${session.encoderName} · 关窗进托盘自动停采预览极低占用`}
+              data-tip={bi(
+                `编码器：${session.encoderName} · 关窗进托盘自动停采预览极低占用`,
+                `Encoder: ${session.encoderName} · Closing window stops preview for minimal RAM`,
+              )}
             >
               {metricsLabel}
             </span>
@@ -137,10 +150,15 @@ export function LiveStageView({
           {!previewUrl && (
             <div style={{ textAlign: 'center', padding: '8px 0' }}>
               <div style={{ fontSize: 18, fontWeight: 600, letterSpacing: '-0.02em' }}>
-                正在实时推送画面
+                {bi('正在实时推送画面', 'Live Screen Casting')}
               </div>
               <div style={{ marginTop: 6, fontSize: 12.5, color: 'rgba(248,250,252,0.68)' }}>
-                {session.dlnaLiveUrl ? 'DLNA 实时流 + 网页极速端同步就绪' : '网页极速接收端就绪 · 打开右侧「网页码」扫码观看'}
+                {session.dlnaLiveUrl
+                  ? bi('DLNA 实时流 + 网页极速端同步就绪', 'DLNA live stream & Web Receiver ready')
+                  : bi(
+                      '网页极速接收端就绪 · 打开右侧「网页码」扫码观看',
+                      'Web Receiver ready · Click "Web Cast" below to view QR code',
+                    )}
               </div>
             </div>
           )}
@@ -150,18 +168,24 @@ export function LiveStageView({
               className="glass-tag"
               data-tip={
                 session.needsVirtualDriverHint
-                  ? '提示：本机未装虚拟声卡，可安装合法虚拟声卡以在无音箱电脑上实现防回声静音'
-                  : '停止投屏或异常退出重启时均会自动还原电脑扬声器'
+                  ? bi(
+                      '提示：本机未装虚拟声卡，可安装合法虚拟声卡以在无音箱电脑上实现防回声静音',
+                      'Tip: No virtual audio device detected on headless PC for speaker-free anti-echo',
+                    )
+                  : bi(
+                      '停止投屏或异常退出重启时均会自动还原电脑扬声器',
+                      'PC speaker output is automatically restored on stop or crash recovery',
+                    )
               }
             >
               {session.audioStrategy}
             </span>
             <span className="glass-tag">
               {session.sourceKind === 'window'
-                ? '单窗口隐私模式'
+                ? bi('单窗口隐私模式', 'Single-Window Privacy')
                 : session.isHdr
-                  ? 'HDR → SDR 校准'
-                  : 'DXGI 整屏直采'}
+                  ? bi('HDR → SDR 校准', 'HDR → SDR LUT')
+                  : bi('DXGI 整屏直采', 'DXGI Fullscreen')}
             </span>
           </div>
         </div>
@@ -178,8 +202,12 @@ export function LiveStageView({
               strokeLinecap="round"
             />
           </svg>
-          <div style={{ fontSize: 15, fontWeight: 600 }}>电视已黑屏遮罩并静音</div>
-          <div style={{ fontSize: 12, color: '#94a3b8' }}>切换私密文档不穿帮 · 点击下方「恢复画面」继续</div>
+          <div style={{ fontSize: 15, fontWeight: 600 }}>
+            {bi('电视已黑屏遮罩并静音', 'TV Privacy Mask & Mute Active')}
+          </div>
+          <div style={{ fontSize: 12, color: '#94a3b8' }}>
+            {bi('切换私密文档不穿帮 · 点击下方「恢复画面」继续', 'Safe to switch private tabs · Click "Resume" below')}
+          </div>
         </div>
       </div>
 
@@ -189,41 +217,47 @@ export function LiveStageView({
             type="button"
             className={`dock-btn${privacyMasked ? ' active' : ''}`}
             onClick={onToggleMask}
-            data-tip="立即向电视输出纯黑静音帧，切文档或输密码不穿帮"
+            data-tip={bi(
+              '立即向电视输出纯黑静音帧，切文档或输密码不穿帮',
+              'Send black muted frames to TV immediately while switching private windows',
+            )}
           >
-            {privacyMasked ? '恢复画面' : '黑屏遮罩'}
+            {privacyMasked ? bi('恢复画面', 'Resume') : bi('黑屏遮罩', 'Privacy Mask')}
           </button>
           <button
             type="button"
             className="dock-btn active"
             onClick={onCycleAudio}
-            data-tip="点击切换声音模式（仅电视声 / 双端发声 / 静音）"
+            data-tip={bi(
+              '点击切换声音模式（仅电视声 / 双端发声 / 静音）',
+              'Cycle audio route (TV Only / Both / TV Muted)',
+            )}
           >
-            {AUDIO_SHORT[audioMode]}
+            {audioLabel}
           </button>
           <button
             type="button"
             className="dock-btn"
             onClick={onOpenWebCode}
-            data-tip="查看局域网网页免装二维码与短链接"
+            data-tip={bi('查看局域网网页免装二维码与短链接', 'Show LAN Web Cast QR & URL')}
           >
-            网页码
+            {bi('网页码', 'Web QR')}
           </button>
           <button
             type="button"
             className="dock-btn"
             onClick={onChangeSource}
-            data-tip="更换要投屏的显示器或单个窗口"
+            data-tip={bi('更换要投屏的显示器或单个窗口', 'Change display or application window')}
           >
-            切画面
+            {bi('切画面', 'Source')}
           </button>
           <button
             type="button"
             className="dock-btn danger"
             onClick={onStop}
-            data-tip="停止推流并自动还原电脑扬声器默认输出"
+            data-tip={bi('停止推流并自动还原电脑扬声器默认输出', 'Stop casting and restore PC audio')}
           >
-            停止
+            {bi('停止', 'Stop')}
           </button>
         </div>
       </div>

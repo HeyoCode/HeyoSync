@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import gsap from 'gsap';
+import { useI18n } from '../i18n';
 import { api, isTauriRuntime, type DiagnosticReport } from '../types/ipc';
 
 interface DiagnosticsModalProps {
@@ -17,6 +18,7 @@ export function DiagnosticsModal({
   onQuickAction,
   onToast,
 }: DiagnosticsModalProps) {
+  const { bi } = useI18n();
   const maskRef = useRef<HTMLDivElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
   const [loading, setLoading] = useState(false);
@@ -26,7 +28,7 @@ export function DiagnosticsModal({
 
   const runCheck = useCallback(async () => {
     if (!isTauriRuntime()) {
-      onToast('请在桌面端应用内运行本机端口与网络体检', true);
+      onToast(bi('请在桌面端应用内运行本机端口与网络体检', 'Run diagnostics inside the desktop app'), true);
       return;
     }
     setLoading(true);
@@ -34,11 +36,11 @@ export function DiagnosticsModal({
       const rep = await api.runCastDiagnostics();
       setReport(rep);
     } catch (err) {
-      onToast(`体检失败：${String(err)}`, true);
+      onToast(bi(`体检失败：${String(err)}`, `Diagnostics failed: ${String(err)}`), true);
     } finally {
       setLoading(false);
     }
-  }, [onToast]);
+  }, [onToast, bi]);
 
   useEffect(() => {
     if (open) {
@@ -81,7 +83,9 @@ export function DiagnosticsModal({
       if (action === 'reprepare_ports') {
         const pr = await api.preparePorts();
         onToast(
-          pr.allReady ? '端口已重新检测并预留空闲通道' : '部分端口受限，请查看占用进程',
+          pr.allReady
+            ? bi('端口已重新检测并预留空闲通道', 'Ports checked and free channels reserved')
+            : bi('部分端口受限，请查看占用进程', 'Some ports are occupied — check process list'),
           !pr.allReady,
         );
         await runCheck();
@@ -103,7 +107,7 @@ export function DiagnosticsModal({
     setExporting(true);
     try {
       const path = await api.exportDiagnosticBundle();
-      onToast(`已导出脱敏诊断报告：${path}`);
+      onToast(bi(`已导出脱敏诊断报告：${path}`, `Redacted diagnostics exported: ${path}`));
     } catch (err) {
       onToast(String(err), true);
     } finally {
@@ -116,15 +120,15 @@ export function DiagnosticsModal({
       className="modal-mask"
       ref={maskRef}
       role="dialog"
-      aria-label="投屏排查与端口自检"
+      aria-label={bi('投屏排查与端口自检', 'Diagnostics & Port Check')}
       onClick={(e) => {
         if (e.target === maskRef.current) onClose();
       }}
     >
       <div className="modal-card diag-card" ref={cardRef}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <strong style={{ fontSize: 15.5 }}>投屏排查与端口自检</strong>
-          <button type="button" className="circle-btn" onClick={onClose} aria-label="关闭">
+          <strong style={{ fontSize: 15.5 }}>{bi('投屏排查与端口自检', 'Diagnostics & Port Check')}</strong>
+          <button type="button" className="circle-btn" onClick={onClose} aria-label={bi('关闭', 'Close')}>
             ✕
           </button>
         </div>
@@ -141,7 +145,7 @@ export function DiagnosticsModal({
                   onClick={() => void handleAction(report.lastFailure!.quickAction!)}
                 >
                   {busyAction === report.lastFailure.quickAction
-                    ? '处理中…'
+                    ? bi('处理中…', 'Working…')
                     : report.lastFailure.quickActionLabel}
                 </button>
               )}
@@ -159,7 +163,12 @@ export function DiagnosticsModal({
 
         <div className="diag-list">
           {loading && !report ? (
-            <div className="tv-pop-empty">正在检测网卡、防火墙、端口占用、硬编与电视连通性…</div>
+            <div className="tv-pop-empty">
+              {bi(
+                '正在检测网卡、防火墙、端口占用、硬编与电视连通性…',
+                'Checking NICs, firewall, port usage, hardware encoder & TV connectivity…',
+              )}
+            </div>
           ) : (
             (report?.checks ?? []).map((item) => {
               const dotClass =
@@ -181,7 +190,7 @@ export function DiagnosticsModal({
                       disabled={busyAction !== null}
                       onClick={() => void handleAction(item.action!)}
                     >
-                      {isBusy ? '处理中…' : item.actionLabel}
+                      {isBusy ? bi('处理中…', 'Working…') : item.actionLabel}
                     </button>
                   )}
                 </div>
@@ -196,9 +205,12 @@ export function DiagnosticsModal({
             className="dock-btn"
             disabled={exporting || !report}
             onClick={() => void handleExport()}
-            data-tip="自动隐藏本地文件路径与隐私片名，导出至本地诊断日志目录"
+            data-tip={bi(
+              '自动隐藏本地文件路径与隐私片名，导出至本地诊断日志目录',
+              'Redacts local paths & media filenames before exporting JSON report',
+            )}
           >
-            {exporting ? '导出中…' : '导出脱敏报告'}
+            {exporting ? bi('导出中…', 'Exporting…') : bi('导出脱敏报告', 'Export Report')}
           </button>
           <button
             type="button"
@@ -207,7 +219,7 @@ export function DiagnosticsModal({
             disabled={loading || busyAction !== null}
             onClick={() => void runCheck()}
           >
-            {loading ? '体检中…' : '重新体检'}
+            {loading ? bi('体检中…', 'Checking…') : bi('重新体检', 'Re-run Check')}
           </button>
         </div>
       </div>

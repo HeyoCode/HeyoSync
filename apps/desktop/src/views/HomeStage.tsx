@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import gsap from 'gsap';
+import { useI18n } from '../i18n';
 import type { CastMode } from '../types/ipc';
 
 export type ViewName = 'home' | 'screen' | 'live' | 'cinema' | 'web';
@@ -12,6 +13,7 @@ interface HomeStageProps {
 }
 
 export function HomeStage({ castMode, activeTitle, webViewers, onOpenView }: HomeStageProps) {
+  const { bi } = useI18n();
   const gridRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
@@ -50,7 +52,10 @@ export function HomeStage({ castMode, activeTitle, webViewers, onOpenView }: Hom
         onClick={() => onOpenView(isScreenLive ? 'live' : 'screen')}
         onMouseEnter={(e) => hoverIn(e.currentTarget)}
         onMouseLeave={(e) => hoverOut(e.currentTarget)}
-        data-tip="整屏或单窗口隐私投屏 · Win11 隐藏黄框 + HDR 自动校准 + 防回声静音本机"
+        data-tip={bi(
+          '整屏或单窗口隐私投屏 · Win11 隐藏黄框 + HDR 自动校准 + 防回声静音本机',
+          'Full-screen or single-window privacy cast · Win11 borderless + HDR calibration + anti-echo mute',
+        )}
       >
         <div className="mode-visual" aria-hidden="true">
           <svg viewBox="0 0 120 74" width="120" height="74">
@@ -62,15 +67,15 @@ export function HomeStage({ castMode, activeTitle, webViewers, onOpenView }: Hom
             <rect x="34" y="57" width="52" height="5" rx="2.5" fill="#334155" />
           </svg>
         </div>
-        <h2>投画面</h2>
+        <h2>{bi('投画面', 'Cast Screen')}</h2>
         <span className={`mode-kicker${isScreenLive ? ' live-badge' : ''}`}>
           {isScreenLive ? (
             <>
               <span className="pulse-dot ring" />
-              {activeTitle ? '投屏中 · 进入舞台' : '投屏中'}
+              {activeTitle ? bi('投屏中 · 进入舞台', 'Live · Open Stage') : bi('投屏中', 'Live')}
             </>
           ) : (
-            '整屏 · 单窗口'
+            bi('整屏 · 单窗口', 'Display · Window')
           )}
         </span>
       </button>
@@ -81,7 +86,10 @@ export function HomeStage({ castMode, activeTitle, webViewers, onOpenView }: Hom
         onClick={() => onOpenView('cinema')}
         onMouseEnter={(e) => hoverIn(e.currentTarget)}
         onMouseLeave={(e) => hoverOut(e.currentTarget)}
-        data-tip="电视免装 App · 拖入本地 4K MKV/MP4 原画直推，自动识别同目录字幕"
+        data-tip={bi(
+          '电视免装 App · 拖入本地 4K MKV/MP4 原画直推，自动识别同目录字幕',
+          'Zero-install TV push · Drop local 4K MKV/MP4 with auto-matched external subtitles',
+        )}
       >
         <div className="mode-visual" aria-hidden="true">
           <svg viewBox="0 0 120 74" width="120" height="74">
@@ -93,15 +101,15 @@ export function HomeStage({ castMode, activeTitle, webViewers, onOpenView }: Hom
             <rect x="14" y="65" width="42" height="3" rx="1.5" fill="#38bdf8" />
           </svg>
         </div>
-        <h2>推影片</h2>
+        <h2>{bi('推影片', 'Push Movie')}</h2>
         <span className={`mode-kicker${isCinemaLive ? ' live-badge' : ''}`}>
           {isCinemaLive ? (
             <>
               <span className="pulse-dot ring" />
-              直推中 · 点击控制
+              {bi('直推中 · 点击控制', 'Playing · Controls')}
             </>
           ) : (
-            '4K 原画 · 字幕'
+            bi('4K 原画 · 字幕', '4K Direct · Subtitles')
           )}
         </span>
       </button>
@@ -112,7 +120,10 @@ export function HomeStage({ castMode, activeTitle, webViewers, onOpenView }: Hom
         onClick={() => onOpenView('web')}
         onMouseEnter={(e) => hoverIn(e.currentTarget)}
         onMouseLeave={(e) => hoverOut(e.currentTarget)}
-        data-tip="免装 App · 任意电视或平板浏览器打开一次性短链即可 200~800 ms 低延迟观看"
+        data-tip={bi(
+          '免装 App · 任意电视或平板浏览器打开一次性短链即可 200~800 ms 低延迟观看',
+          'No app needed · Open a one-time LAN URL on any TV or tablet browser (200–800 ms)',
+        )}
       >
         <div className="mode-visual" aria-hidden="true">
           <svg viewBox="0 0 21 21" width="54" height="54" shapeRendering="crispEdges">
@@ -123,9 +134,11 @@ export function HomeStage({ castMode, activeTitle, webViewers, onOpenView }: Hom
             />
           </svg>
         </div>
-        <h2>网页码</h2>
+        <h2>{bi('网页码', 'Web Cast')}</h2>
         <span className={`mode-kicker${isScreenLive ? ' live-badge' : ''}`}>
-          {isScreenLive ? `在线 ${webViewers} 端 · 查看码` : '免装 · 跨系统'}
+          {isScreenLive
+            ? bi(`在线 ${webViewers} 端 · 查看码`, `${webViewers} Online · View QR`)
+            : bi('免装 · 跨系统', 'Browser · Cross-OS')}
         </span>
       </button>
     </section>

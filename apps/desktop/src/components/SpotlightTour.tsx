@@ -1,4 +1,5 @@
 import { useEffect, useState, type RefObject } from 'react';
+import { useI18n } from '../i18n';
 
 interface SpotlightTourProps {
   open: boolean;
@@ -9,22 +10,29 @@ interface SpotlightTourProps {
 const TOUR_STEPS = [
   {
     sel: '#tvPillBtn',
-    title: '一触切换局域网电视',
-    desc: '顶部灵动胶囊自动识别电视品牌与有线/Wi-Fi 状态，支持一键扫描或手动添加 IP。',
+    titleZh: '一触切换局域网电视',
+    titleEn: 'Switch LAN TVs in One Click',
+    descZh: '顶部灵动胶囊自动识别电视品牌与在线状态，支持一键扫描或手动添加 IP。',
+    descEn: 'The top pill auto-detects TV brands on your LAN, with 1-click scan or manual IP input.',
   },
   {
     sel: '#homeView',
-    title: '三种核心投屏直达',
-    desc: '零冗余菜单：直接推本地 4K 原画影片（免装 DLNA），后续还将解锁实时隐私投屏与网页免装码。',
+    titleZh: '三种核心投屏直达',
+    titleEn: 'Three Casting Modes Ready',
+    descZh: '支持原生 2K/4K 实时投屏、4K 原画推影片与浏览器免装网页码，按场景一键直达。',
+    descEn: 'Jump straight into native 2K/4K live screen cast, 4K movie push, or zero-install Web Cast.',
   },
   {
     sel: '#adbBtn',
-    title: '免 U 盘 ADB 远程装端',
-    desc: '支持传统 5555 与 Android 11+ 无线配对码，内置加密推送与自动拉起电视端（Phase 3 解锁）。',
+    titleZh: '免 U 盘 ADB 远程装端',
+    titleEn: '1-Click Remote ADB Deploy',
+    descZh: '支持传统 5555 与 Android 11+ 无线配对码，无需 U 盘一键推送并自动拉起电视端。',
+    descEn: 'Supports legacy 5555 and Android 11+ pairing code to push & launch HeyoSync TV remotely.',
   },
 ];
 
 export function SpotlightTour({ open, windowRef, onClose }: SpotlightTourProps) {
+  const { bi } = useI18n();
   const [stepIdx, setStepIdx] = useState(0);
   const [rect, setRect] = useState({
     spotLeft: 0,
@@ -81,7 +89,7 @@ export function SpotlightTour({ open, windowRef, onClose }: SpotlightTourProps) 
   const isLast = stepIdx === TOUR_STEPS.length - 1;
 
   return (
-    <div className="tour-overlay" role="dialog" aria-label="交互引导">
+    <div className="tour-overlay" role="dialog" aria-label={bi('交互引导', 'Quick Tour')}>
       <div
         className="tour-spot"
         style={{
@@ -98,15 +106,15 @@ export function SpotlightTour({ open, windowRef, onClose }: SpotlightTourProps) 
         <span className="tour-step-tag">
           {stepIdx + 1} / {TOUR_STEPS.length}
         </span>
-        <div className="tour-title">{step.title}</div>
-        <div className="tour-desc">{step.desc}</div>
+        <div className="tour-title">{bi(step.titleZh, step.titleEn)}</div>
+        <div className="tour-desc">{bi(step.descZh, step.descEn)}</div>
         <div className="tour-foot">
           <button
             type="button"
             onClick={onClose}
             style={{ fontSize: 12.5, color: 'var(--muted)' }}
           >
-            跳过
+            {bi('跳过', 'Skip')}
           </button>
           <button
             type="button"
@@ -117,7 +125,7 @@ export function SpotlightTour({ open, windowRef, onClose }: SpotlightTourProps) 
               else setStepIdx((i) => i + 1);
             }}
           >
-            {isLast ? '完成体验' : '下一步'}
+            {isLast ? bi('完成体验', 'Done') : bi('下一步', 'Next')}
           </button>
         </div>
       </div>

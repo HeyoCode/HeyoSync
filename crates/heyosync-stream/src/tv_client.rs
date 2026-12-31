@@ -165,6 +165,7 @@ impl TvStreamClient {
         client_id: &str,
         client_name: &str,
         pubkey_fp: &str,
+        lang: &str,
     ) -> Result<TvConnectOutcome, TvClientError> {
         let addr = SocketAddr::from((tv_ip, TV_CONTROL_PORT));
         let mut stream = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(addr))
@@ -180,7 +181,8 @@ impl TvStreamClient {
                 "protocol": 1,
                 "client_id": client_id,
                 "client_name": client_name,
-                "pubkey_fp": pubkey_fp
+                "pubkey_fp": pubkey_fp,
+                "lang": lang
             }),
         )
         .await?;
@@ -207,9 +209,10 @@ impl TvStreamClient {
         client_id: &str,
         client_name: &str,
         pubkey_fp: &str,
+        lang: &str,
         pin_opt: Option<&str>,
     ) -> Result<Self, TvClientError> {
-        match Self::begin_connect(tv_ip, client_id, client_name, pubkey_fp).await? {
+        match Self::begin_connect(tv_ip, client_id, client_name, pubkey_fp, lang).await? {
             TvConnectOutcome::Connected(c) => Ok(c),
             TvConnectOutcome::PinPending(pending) => {
                 if let Some(pin) = pin_opt {
@@ -518,6 +521,16 @@ impl TvStreamClient {
         write_json_frame(
             &mut *w,
             &json!({ "type": "STREAM_PAUSE", "black_mask": masked }),
+        )
+        .await
+    }
+
+    /// 实时同步电脑端界面语言至电视端（不断流、不重启原地切换文案）
+    pub async fn set_language(&self, lang: &str) -> Result<(), TvClientError> {
+        let mut w = self.ctrl_writer.lock().await;
+        write_json_frame(
+            &mut *w,
+            &json!({ "type": "SET_LANGUAGE", "lang": lang }),
         )
         .await
     }
@@ -887,5 +900,24 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(client.take_stream_ready());
         assert_eq!(client.take_pending_seek_delta(), 15);
+    }
+
+    #[tokio::test]
+    async fn set_language_sends_realtime_control_frame() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let msg = read_json_frame(&mut sock).await.unwrap();
+            assert_eq!(msg["type"], "SET_LANGUAGE");
+            assert_eq!(msg["lang"], "en");
+        });
+
+        let sock = TcpStream::connect(addr).await.unwrap();
+        let ack = json!({ "type": "HELLO_ACK", "device_name": "TV", "app_version": "0.1.5", "version_code": 6 });
+        let client = TvStreamClient::from_authed_stream(Ipv4Addr::LOCALHOST, sock, &ack);
+        client.set_language("en").await.unwrap();
+        server.await.unwrap();
     }
 }

@@ -272,7 +272,7 @@ export interface UpdateProgressEvent {
 }
 
 export const DEFAULT_SNAPSHOT: AppStateSnapshot = {
-  version: '0.1.1',
+  version: '0.1.2',
   hostLanIp: null,
   firewallAllowed: true,
   devices: [],
@@ -380,17 +380,19 @@ export const api = {
   runCastDiagnostics: () => invoke<DiagnosticReport>('run_cast_diagnostics'),
   exportDiagnosticBundle: () => invoke<string>('export_diagnostic_bundle'),
 
-  // Phase 5：作者与 GitHub 页面信息 + 在线更新
+  // Phase 5：作者与 GitHub 页面信息 + 在线更新 + 多语言同步
   getAppMeta: () => invoke<AppMetaInfo>('get_app_meta'),
   setUpdateMirror: (prefix: string) => invoke<string>('set_update_mirror', { prefix }),
   checkForUpdates: (autoMode = false) =>
     invoke<UpdateCheckResult | null>('check_for_updates', { autoMode }),
-  downloadAndInstallUpdate: (info: UpdateCheckResult, mirrorOverride?: string | null) =>
+  downloadAndInstallUpdate: (mirrorOverride?: string | null) =>
     invoke<void>('download_and_install_update', {
-      info,
       mirrorOverride: mirrorOverride ?? null,
     }),
   openExternalUrl: (url: string) => invoke<void>('open_external_url', { url }),
+  getAppLanguage: () => invoke<string | null>('get_app_language'),
+  setAppLanguage: (lang: string, persist = true) =>
+    invoke<string>('set_app_language', { lang, persist }),
 
   onStatePatch: (cb: (snap: AppStateSnapshot) => void): Promise<UnlistenFn> =>
     listen<AppStateSnapshot>('heyosync://state-patch', (e) => cb(e.payload)),

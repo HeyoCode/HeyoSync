@@ -7,6 +7,7 @@ import { FirewallBanner } from './components/FirewallBanner';
 import { SpotlightTour } from './components/SpotlightTour';
 import { TooltipProvider } from './components/TooltipProvider';
 import { TvPill } from './components/TvPill';
+import { useI18n } from './i18n';
 import { CinemaView } from './views/CinemaView';
 import { HomeStage, type ViewName } from './views/HomeStage';
 import { LiveStageView } from './views/LiveStageView';
@@ -32,6 +33,7 @@ const VIDEO_EXT_RE = /\.(mp4|mkv|mov|avi|ts|m2ts|webm|flv|wmv|m4v)$/i;
 const AUDIO_CYCLE: AudioRouteMode[] = ['tv-only', 'both', 'pc-only'];
 
 export function App() {
+  const { bi, lang, toggleLang } = useI18n();
   const windowRef = useRef<HTMLDivElement>(null);
   const [snapshot, setSnapshot] = useState<AppStateSnapshot>(DEFAULT_SNAPSHOT);
   const [view, setView] = useState<ViewName>('home');
@@ -109,9 +111,12 @@ export function App() {
   const showUpdateToast = useCallback(
     (latestVersion: string) => {
       setToast({
-        msg: `发现新版本 v${latestVersion}，支持一键在线更新`,
+        msg: bi(
+          `发现新版本 v${latestVersion}，支持一键在线更新`,
+          `New version v${latestVersion} available — 1-click update ready`,
+        ),
         err: false,
-        actionLabel: '去更新',
+        actionLabel: bi('去更新', 'Update'),
         onAction: () => {
           clearToastTimer();
           setToast(null);
@@ -120,8 +125,11 @@ export function App() {
       });
       scheduleToastDismiss(12000);
     },
-    [clearToastTimer, scheduleToastDismiss],
+    [clearToastTimer, scheduleToastDismiss, bi],
   );
+
+  const showUpdateToastRef = useRef(showUpdateToast);
+  showUpdateToastRef.current = showUpdateToast;
 
   useEffect(() => () => clearToastTimer(), [clearToastTimer]);
 
@@ -130,7 +138,19 @@ export function App() {
   const closeTour = useCallback(() => setTourOpen(false), []);
   const closeAbout = useCallback(() => setAboutOpen(false), []);
 
-  // 软件启动后延迟 2 秒自动检查更新，发现新版本立即提示（同会话不重复弹窗）+ 监听托盘「关于与检查更新」菜单
+  // 切换语言时若存在活跃实时投屏，同步刷新后端已带新 ?lang= 参数的 webUrl 与 qrSvg
+  useEffect(() => {
+    if (!isTauriRuntime() || !liveSession) return;
+    api
+      .getActiveLive()
+      .then((live) => {
+        if (live) setLiveSession(live);
+      })
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lang]);
+
+  // 软件启动后延迟 2 秒自动检查更新（仅挂载执行一次，避免切换语言重复请求 GitHub API）
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let disposed = false;
@@ -154,7 +174,7 @@ export function App() {
             const notifiedKey = `heyosync.notified.${res.latestVersion}`;
             if (!sessionStorage.getItem(notifiedKey)) {
               sessionStorage.setItem(notifiedKey, '1');
-              showUpdateToast(res.latestVersion);
+              showUpdateToastRef.current(res.latestVersion);
             }
           }
         })
@@ -166,7 +186,7 @@ export function App() {
       window.clearTimeout(timer);
       if (unlistenAbout) unlistenAbout();
     };
-  }, [showUpdateToast]);
+  }, []);
 
   // 监听电视遥控器直接按「允许并永久信任」或拒绝/超时事件
   useEffect(() => {
@@ -669,8 +689,11 @@ export function App() {
               type="button"
               className="circle-btn"
               onClick={openDiagnostics}
-              aria-label="投屏排查与端口自检"
-              data-tip="投屏排查与端口自检 · 检测端口占用进程、网卡、防火墙与电视连通性"
+              aria-label={bi('投屏排查与端口自检', 'Diagnostics & Port Check')}
+              data-tip={bi(
+                '投屏排查与端口自检 · 检测端口占用进程、网卡、防火墙与电视连通性',
+                'Diagnostics & Port Check · Inspect NICs, firewall, ports & TV reachability',
+              )}
             >
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
                 <path d="M12 3l7 3v5c0 5-3.2 8.7-7 10-3.8-1.3-7-5-7-10V6l7-3Z" strokeLinejoin="round" />
@@ -682,8 +705,11 @@ export function App() {
               type="button"
               className="circle-btn"
               onClick={() => setAdbOpen(true)}
-              aria-label="ADB 远程装端"
-              data-tip="ADB 远程安装电视端 · 5555 与 Android 11+ 配对码"
+              aria-label={bi('ADB 远程装端', '1-Click ADB Deploy')}
+              data-tip={bi(
+                'ADB 远程安装电视端 · 5555 与 Android 11+ 配对码',
+                '1-Click Remote ADB Deploy · Legacy 5555 & Android 11+ Pairing',
+              )}
             >
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
                 <path d="M13 2L4.5 13.5H12L11 22l8.5-11.5H12L13 2Z" strokeLinejoin="round" />
@@ -696,8 +722,8 @@ export function App() {
                 setView('home');
                 setTourOpen(true);
               }}
-              aria-label="交互引导"
-              data-tip="30 秒交互引导 · 快速上手"
+              aria-label={bi('交互引导', 'Quick Tour')}
+              data-tip={bi('30 秒交互引导 · 快速上手', '30-Second Interactive Tour')}
             >
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                 <circle cx="12" cy="12" r="9.5" />
@@ -708,8 +734,8 @@ export function App() {
               type="button"
               className="circle-btn"
               onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
-              aria-label="切换深浅色"
-              data-tip="切换深浅色外观"
+              aria-label={bi('切换深浅色', 'Toggle Light/Dark Theme')}
+              data-tip={bi('切换深浅色外观', 'Toggle Light / Dark Appearance')}
             >
               {theme === 'light' ? (
                 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
@@ -817,12 +843,21 @@ export function App() {
               type="button"
               className="footer-pill num"
               onClick={() => void handleToggleNicMenu()}
-              data-tip="点击切换本机物理局域网网卡（已自动过滤 WSL / VPN 虚拟网卡）"
+              data-tip={bi(
+                '点击切换本机物理局域网网卡（已自动过滤 WSL / VPN 虚拟网卡）',
+                'Switch host physical LAN NIC (WSL / VPN adapters auto-filtered)',
+              )}
             >
               <span className={`pulse-dot${snapshot.hostLanIp ? '' : ' warn'}`} />
               <span>
-                {snapshot.hostLanIp ? `本机 ${snapshot.hostLanIp}` : '未检测到物理局域网网卡'}
-                {snapshot.encoderName ? ` · ${snapshot.encoderName}` : snapshot.firewallAllowed ? ' · 防火墙已放行' : ' · 待放行防火墙'}
+                {snapshot.hostLanIp
+                  ? `${bi('本机', 'Host')} ${snapshot.hostLanIp}`
+                  : bi('未检测到物理局域网网卡', 'No physical LAN NIC')}
+                {snapshot.encoderName
+                  ? ` · ${snapshot.encoderName}`
+                  : snapshot.firewallAllowed
+                    ? bi(' · 防火墙已放行', ' · Firewall OK')
+                    : bi(' · 待放行防火墙', ' · Firewall Pending')}
               </span>
             </button>
 
@@ -831,9 +866,24 @@ export function App() {
                 type="button"
                 className="footer-pill"
                 onClick={() => void handleAudioRescue()}
-                data-tip="异常退出时一键强制恢复电脑扬声器默认输出与取消静音"
+                data-tip={bi(
+                  '异常退出时一键强制恢复电脑扬声器默认输出与取消静音',
+                  'Force-restore PC default audio output & unmute',
+                )}
               >
-                {snapshot.audioHealthy ? '声音正常' : '恢复电脑声音'}
+                {snapshot.audioHealthy ? bi('声音正常', 'Audio OK') : bi('恢复电脑声音', 'Restore Audio')}
+              </button>
+
+              <button
+                type="button"
+                className="footer-pill"
+                onClick={toggleLang}
+                data-tip={bi(
+                  '切换中/英文界面（已连接的 HeyoSync TV 电视端将自动同步切换）',
+                  'Switch EN / 中文 (connected HeyoSync TV switches automatically)',
+                )}
+              >
+                {lang === 'en' ? '中' : 'EN'}
               </button>
 
               <button
@@ -842,8 +892,11 @@ export function App() {
                 onClick={() => setAboutOpen(true)}
                 data-tip={
                   availableUpdate?.hasUpdate
-                    ? `发现新版本 v${availableUpdate.latestVersion}，点击查看更新与关于信息`
-                    : '关于 HeyoSync、GitHub 主页与检查在线更新'
+                    ? bi(
+                        `发现新版本 v${availableUpdate.latestVersion}，点击查看更新与关于信息`,
+                        `Update v${availableUpdate.latestVersion} available — click to view`,
+                      )
+                    : bi('关于 HeyoSync、GitHub 主页与检查在线更新', 'About HeyoSync, GitHub & Updates')
                 }
               >
                 <svg
@@ -859,25 +912,25 @@ export function App() {
                 {availableUpdate?.hasUpdate && <span className="update-dot" />}
                 <span>
                   v{snapshot.version}
-                  {availableUpdate?.hasUpdate ? ' · 有新版本' : ''}
+                  {availableUpdate?.hasUpdate ? bi(' · 有新版本', ' · Update') : ''}
                 </span>
               </button>
             </div>
 
             {nicOpen && (
-              <div className="nic-popover" role="dialog" aria-label="切换物理局域网网卡">
+              <div className="nic-popover" role="dialog" aria-label={bi('切换物理局域网网卡', 'Select LAN NIC')}>
                 <div className="tv-pop-head">
-                  <span>选择本机局域网网卡</span>
+                  <span>{bi('选择本机局域网网卡', 'Select Host LAN Adapter')}</span>
                   <button
                     type="button"
                     onClick={() => void handleChooseNic(null)}
                     style={{ color: 'var(--accent)', fontWeight: 600 }}
                   >
-                    自动
+                    {bi('自动', 'Auto')}
                   </button>
                 </div>
                 {nics.length === 0 ? (
-                  <div className="tv-pop-empty">未枚举到局域网 IPv4 网卡</div>
+                  <div className="tv-pop-empty">{bi('未枚举到局域网 IPv4 网卡', 'No IPv4 LAN adapter found')}</div>
                 ) : (
                   nics.map((n) => (
                     <button
@@ -889,7 +942,7 @@ export function App() {
                       <span style={{ minWidth: 0 }}>
                         <div className="tv-opt-title">{n.name}</div>
                         <div className="tv-opt-tag num">
-                          {n.ip} · {n.isVirtual ? '虚拟网卡' : n.isWiredHint ? '有线' : '无线/物理'}
+                          {n.ip} · {n.isVirtual ? bi('虚拟网卡', 'Virtual') : n.isWiredHint ? bi('有线', 'Ethernet') : bi('无线/物理', 'Wi-Fi / LAN')}
                         </div>
                       </span>
                       <span className={`pulse-dot ${n.isVirtual ? 'off' : 'idle'}`} />
@@ -925,21 +978,24 @@ export function App() {
         />
 
         {pinPrompt && (
-          <div className="modal-mask" role="dialog" aria-label="输入电视 4 位信任配对码">
+          <div className="modal-mask" role="dialog" aria-label={bi('输入电视 4 位信任配对码', 'Enter 4-Digit TV PIN')}>
             <div className="modal-card" style={{ width: 352 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <strong style={{ fontSize: 15.5 }}>首次连接信任校验</strong>
+                <strong style={{ fontSize: 15.5 }}>{bi('首次连接信任校验', 'First-Time Trust Verification')}</strong>
                 <button
                   type="button"
                   className="circle-btn"
                   onClick={handleCancelPin}
-                  aria-label="关闭"
+                  aria-label={bi('关闭', 'Close')}
                 >
                   ✕
                 </button>
               </div>
               <div style={{ fontSize: 12.5, color: 'var(--muted)', lineHeight: 1.5 }}>
-                电视屏幕已显示 4 位配对码：请在下方输入，或直接用遥控器点「允许并永久信任」（电脑将自动直通）。
+                {bi(
+                  '电视屏幕已显示 4 位配对码：请在下方输入，或直接用遥控器点「允许并永久信任」（电脑将自动直通）。',
+                  'A 4-digit PIN is shown on your TV. Enter it below, or click "Allow & Trust Forever" with your TV remote.',
+                )}
               </div>
               <input
                 type="text"
@@ -973,7 +1029,7 @@ export function App() {
                 disabled={pinInput.length !== 4 || pinVerifying}
                 onClick={() => void handleSubmitPin()}
               >
-                {pinVerifying ? '正在校验…' : '验证并信任本机'}
+                {pinVerifying ? bi('正在校验…', 'Verifying…') : bi('验证并信任本机', 'Verify & Trust PC')}
               </button>
             </div>
           </div>
@@ -1001,7 +1057,7 @@ export function App() {
                 className="toast-action"
                 onClick={openDiagnostics}
               >
-                {diagOpen ? '刷新体检' : '排查'}
+                {diagOpen ? bi('刷新体检', 'Re-check') : bi('排查', 'Diagnose')}
               </button>
             ) : toast.onAction && toast.actionLabel ? (
               <button
