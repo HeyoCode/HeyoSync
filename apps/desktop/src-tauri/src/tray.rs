@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, WebviewUrl, WebviewWindowBuilder,
+    AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder,
 };
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
@@ -50,11 +50,12 @@ pub fn attach_destroy_on_close(win: &tauri::WebviewWindow) {
 /// 初始化系统托盘与急救菜单
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let open_item = MenuItem::with_id(app, "open", "打开 HeyoSync 主窗口", true, None::<&str>)?;
+    let about_item = MenuItem::with_id(app, "about", "关于与检查更新", true, None::<&str>)?;
     let recover_item = MenuItem::with_id(app, "recover_audio", "一键恢复电脑默认声音", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", "退出 HeyoSync", true, None::<&str>)?;
 
-    let menu = Menu::with_items(app, &[&open_item, &recover_item, &sep, &quit_item])?;
+    let menu = Menu::with_items(app, &[&open_item, &about_item, &recover_item, &sep, &quit_item])?;
 
     let mut builder = TrayIconBuilder::with_id("heyosync-tray")
         .tooltip("HeyoSync · 局域网投屏")
@@ -63,6 +64,19 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => {
                 let _ = show_or_recreate_main_window(app);
+            }
+            "about" => {
+                let had_win = app.get_webview_window(MAIN_WINDOW_LABEL).is_some();
+                let _ = show_or_recreate_main_window(app);
+                let app_clone = app.clone();
+                if had_win {
+                    let _ = app_clone.emit("heyosync://open-about", ());
+                } else {
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                        let _ = app_clone.emit("heyosync://open-about", ());
+                    });
+                }
             }
             "recover_audio" => {
                 let _ = heyosync_capture::force_recover_system_audio();

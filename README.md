@@ -18,7 +18,7 @@
   <img src="https://img.shields.io/badge/Core-Rust%20%2B%20Tauri%20v2-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust + Tauri v2" />
   <img src="https://img.shields.io/badge/UI-React%2019%20%2B%20GSAP%203-61DAFB?style=flat-square&logo=react&logoColor=black" alt="React 19 + GSAP 3" />
   <img src="https://img.shields.io/badge/TV%20Receiver-Android%205.0%2B%20(Kotlin)-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android TV 5.0+" />
-  <img src="https://img.shields.io/badge/Portable%20ZIP-3.6%20MB-2EA44F?style=flat-square" alt="Portable ZIP 3.6 MB" />
+  <img src="https://img.shields.io/badge/Portable%20ZIP-3.76%20MB-2EA44F?style=flat-square" alt="Portable ZIP 3.76 MB" />
   <img src="https://img.shields.io/badge/TV%20APK-1.01%20MB-2EA44F?style=flat-square" alt="TV APK 1.01 MB" />
   <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" />
 </p>
@@ -148,8 +148,8 @@ flowchart LR
 
 | 发行文件 | 体积 | 适用环境与说明 | 直接下载 |
 | :--- | :---: | :--- | :---: |
-| **Windows 绿色便携包（推荐）** | `3.60 MB` | Windows 10/11 (x64)，解压即用；已内嵌电视端 APK，支持电脑端 ADB 一键装端 | [**下载 Portable ZIP**](https://github.com/HeyoCode/HeyoSync/releases/latest/download/HeyoSync-v0.1.0-win-x64-portable.zip) |
-| **Android TV 独立接收端** | `1.01 MB` | Android 5.0+（`armeabi-v7a` + `arm64-v8a`），供未开启 ADB 时 U 盘手动安装 | [**下载 TV APK**](https://github.com/HeyoCode/HeyoSync/releases/latest/download/HeyoSync-TV-v0.1.0.apk) |
+| **Windows 绿色便携包（推荐）** | `3.76 MB` | Windows 10/11 (x64)，解压即用；已内嵌电视端 APK，支持电脑端 ADB 一键装端 | [**下载 Portable ZIP**](https://github.com/HeyoCode/HeyoSync/releases/latest/download/HeyoSync-v0.1.1-win-x64-portable.zip) |
+| **Android TV 独立接收端** | `1.01 MB` | Android 5.0+（`armeabi-v7a` + `arm64-v8a`），供未开启 ADB 时 U 盘手动安装 | [**下载 TV APK**](https://github.com/HeyoCode/HeyoSync/releases/latest/download/HeyoSync-TV-v0.1.1.apk) |
 | **SHA-256 校验清单** | `277 B` | 用于核验下载包完整性 | [**查看 SHA256SUMS.txt**](https://github.com/HeyoCode/HeyoSync/releases/latest/download/SHA256SUMS.txt) |
 
 ---
@@ -229,5 +229,17 @@ HeyoSync/
 
 - 本项目本体基于 **[MIT License](LICENSE)** 开源发布。
 - **虚拟声卡合规红线**：HeyoSync 不包含、不捆绑、不静默下载任何闭源第三方虚拟声卡驱动；优先使用 Windows 原生免驱进程回环截获方案。
+- **在线更新安全红线**：桌面端内置在线更新引擎，支持直连 GitHub 官方源、3 个精选国内加速镜像与自定义 HTTPS 镜像前缀，下载后强制执行 **SHA-256 逐字节完整性校验** 与热替换回滚保护。
 - 完整的第三方组件许可、Media3 LGPL 音频扩展重编脚本与商标归属声明详见 **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)**。
 - 传输层与控制信令细节详见 **[HeyoSync v1 协议规范](docs/protocols/heyosync-v1.md)**。
+
+---
+
+## 👨‍💻 作者与社区
+
+- **作者**：**Heyo**（[@HeyoCode](https://github.com/HeyoCode)）
+- **GitHub 主页**：[https://github.com/HeyoCode/HeyoSync](https://github.com/HeyoCode/HeyoSync)
+- **版本发布**：[GitHub Releases](https://github.com/HeyoCode/HeyoSync/releases)
+- **问题反馈与建议**：[GitHub Issues](https://github.com/HeyoCode/HeyoSync/issues)
+
+如果 HeyoSync 帮你解决了局域网有线/无线投屏的痛点，欢迎点一颗 ⭐ **Star** 支持！

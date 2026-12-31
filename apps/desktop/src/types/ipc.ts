@@ -225,8 +225,54 @@ export interface DiagnosticReport {
   lastFailure: TroubleshootHint | null;
 }
 
+export interface MirrorPreset {
+  id: string;
+  name: string;
+  prefix: string;
+  description: string;
+}
+
+export interface AppMetaInfo {
+  appName: string;
+  version: string;
+  embeddedTvVersion: string;
+  embeddedTvVersionCode: number;
+  author: string;
+  license: string;
+  githubRepoUrl: string;
+  githubAuthorUrl: string;
+  githubReleasesUrl: string;
+  githubIssuesUrl: string;
+  mirrorPrefix: string;
+  mirrorPresets: MirrorPreset[];
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  releaseUrl: string;
+  publishedAt: string | null;
+  assetName: string | null;
+  assetSize: number | null;
+  downloadUrl: string | null;
+  expectedSha256: string | null;
+  sha256SumsUrl: string | null;
+  mirrorPrefix: string;
+}
+
+export interface UpdateProgressEvent {
+  stage: 'downloading' | 'verifying' | 'extracting' | 'restarting' | string;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  message: string;
+}
+
 export const DEFAULT_SNAPSHOT: AppStateSnapshot = {
-  version: '0.1.0',
+  version: '0.1.1',
   hostLanIp: null,
   firewallAllowed: true,
   devices: [],
@@ -334,6 +380,18 @@ export const api = {
   runCastDiagnostics: () => invoke<DiagnosticReport>('run_cast_diagnostics'),
   exportDiagnosticBundle: () => invoke<string>('export_diagnostic_bundle'),
 
+  // Phase 5：作者与 GitHub 页面信息 + 在线更新
+  getAppMeta: () => invoke<AppMetaInfo>('get_app_meta'),
+  setUpdateMirror: (prefix: string) => invoke<string>('set_update_mirror', { prefix }),
+  checkForUpdates: (autoMode = false) =>
+    invoke<UpdateCheckResult | null>('check_for_updates', { autoMode }),
+  downloadAndInstallUpdate: (info: UpdateCheckResult, mirrorOverride?: string | null) =>
+    invoke<void>('download_and_install_update', {
+      info,
+      mirrorOverride: mirrorOverride ?? null,
+    }),
+  openExternalUrl: (url: string) => invoke<void>('open_external_url', { url }),
+
   onStatePatch: (cb: (snap: AppStateSnapshot) => void): Promise<UnlistenFn> =>
     listen<AppStateSnapshot>('heyosync://state-patch', (e) => cb(e.payload)),
   onLivePreview: (cb: (dataUrl: string) => void): Promise<UnlistenFn> =>
@@ -346,6 +404,10 @@ export const api = {
     listen<{ approved: boolean; message?: string }>('heyosync://pin-approved', (e) =>
       cb(e.payload),
     ),
+  onUpdateProgress: (cb: (p: UpdateProgressEvent) => void): Promise<UnlistenFn> =>
+    listen<UpdateProgressEvent>('heyosync://update-progress', (e) => cb(e.payload)),
+  onOpenAbout: (cb: () => void): Promise<UnlistenFn> =>
+    listen('heyosync://open-about', () => cb()),
 };
 
 /** 格式化秒数为 HH:MM:SS 或 MM:SS */

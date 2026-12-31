@@ -17,6 +17,7 @@ custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
 base64 = "0.22"
+futures-util = "0.3"
 heyosync-adb = { path = "../../../crates/heyosync-adb" }
 heyosync-capture = { path = "../../../crates/heyosync-capture" }
 heyosync-codec = { path = "../../../crates/heyosync-codec" }
@@ -24,11 +25,14 @@ heyosync-core = { path = "../../../crates/heyosync-core" }
 heyosync-discovery = { path = "../../../crates/heyosync-discovery" }
 heyosync-dlna = { path = "../../../crates/heyosync-dlna" }
 heyosync-stream = { path = "../../../crates/heyosync-stream" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+zip = { version = "2", default-features = false, features = ["deflate"] }

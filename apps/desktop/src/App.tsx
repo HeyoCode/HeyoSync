@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { AboutUpdateModal } from './components/AboutUpdateModal';
 import { AdbModal } from './components/AdbModal';
 import { DiagnosticsModal } from './components/DiagnosticsModal';
 import { FirewallBanner } from './components/FirewallBanner';
@@ -24,6 +25,7 @@ import {
   type MediaSessionDto,
   type MediaTranscodeMode,
   type QualityPreset,
+  type UpdateCheckResult,
 } from './types/ipc';
 
 const VIDEO_EXT_RE = /\.(mp4|mkv|mov|avi|ts|m2ts|webm|flv|wmv|m4v)$/i;
@@ -43,6 +45,8 @@ export function App() {
   const [diagOpen, setDiagOpen] = useState(false);
   const [diagRefreshTick, setDiagRefreshTick] = useState(0);
   const [tourOpen, setTourOpen] = useState(false);
+  const [aboutOpen, setAboutOpen] = useState(false);
+  const [availableUpdate, setAvailableUpdate] = useState<UpdateCheckResult | null>(null);
 
   // Phase 1：本地影片直推态
   const [activeMedia, setActiveMedia] = useState<MediaSessionDto | null>(null);
@@ -67,7 +71,12 @@ export function App() {
   // 网卡与轻提示
   const [nics, setNics] = useState<LocalInterface[]>([]);
   const [nicOpen, setNicOpen] = useState(false);
-  const [toast, setToast] = useState<{ msg: string; err: boolean } | null>(null);
+  const [toast, setToast] = useState<{
+    msg: string;
+    err: boolean;
+    actionLabel?: string;
+    onAction?: () => void;
+  } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
   const clearToastTimer = useCallback(() => {
@@ -97,11 +106,67 @@ export function App() {
     [scheduleToastDismiss],
   );
 
+  const showUpdateToast = useCallback(
+    (latestVersion: string) => {
+      setToast({
+        msg: `发现新版本 v${latestVersion}，支持一键在线更新`,
+        err: false,
+        actionLabel: '去更新',
+        onAction: () => {
+          clearToastTimer();
+          setToast(null);
+          setAboutOpen(true);
+        },
+      });
+      scheduleToastDismiss(12000);
+    },
+    [clearToastTimer, scheduleToastDismiss],
+  );
+
   useEffect(() => () => clearToastTimer(), [clearToastTimer]);
 
   const closeAdb = useCallback(() => setAdbOpen(false), []);
   const closeDiag = useCallback(() => setDiagOpen(false), []);
   const closeTour = useCallback(() => setTourOpen(false), []);
+  const closeAbout = useCallback(() => setAboutOpen(false), []);
+
+  // 软件启动后延迟 2 秒自动检查更新，发现新版本立即提示（同会话不重复弹窗）+ 监听托盘「关于与检查更新」菜单
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    let unlistenAbout: (() => void) | null = null;
+    api
+      .onOpenAbout(() => {
+        if (!disposed) setAboutOpen(true);
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenAbout = fn;
+      })
+      .catch(() => {});
+
+    const timer = window.setTimeout(() => {
+      api
+        .checkForUpdates(true)
+        .then((res) => {
+          if (!disposed && res?.hasUpdate) {
+            setAvailableUpdate(res);
+            const notifiedKey = `heyosync.notified.${res.latestVersion}`;
+            if (!sessionStorage.getItem(notifiedKey)) {
+              sessionStorage.setItem(notifiedKey, '1');
+              showUpdateToast(res.latestVersion);
+            }
+          }
+        })
+        .catch(() => {});
+    }, 2000);
+
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+      if (unlistenAbout) unlistenAbout();
+    };
+  }, [showUpdateToast]);
 
   // 监听电视遥控器直接按「允许并永久信任」或拒绝/超时事件
   useEffect(() => {
@@ -761,14 +826,43 @@ export function App() {
               </span>
             </button>
 
-            <button
-              type="button"
-              className="footer-pill"
-              onClick={() => void handleAudioRescue()}
-              data-tip="异常退出时一键强制恢复电脑扬声器默认输出与取消静音"
-            >
-              {snapshot.audioHealthy ? '声音正常' : '恢复电脑声音'}
-            </button>
+            <div className="footer-right-group">
+              <button
+                type="button"
+                className="footer-pill"
+                onClick={() => void handleAudioRescue()}
+                data-tip="异常退出时一键强制恢复电脑扬声器默认输出与取消静音"
+              >
+                {snapshot.audioHealthy ? '声音正常' : '恢复电脑声音'}
+              </button>
+
+              <button
+                type="button"
+                className="footer-pill num"
+                onClick={() => setAboutOpen(true)}
+                data-tip={
+                  availableUpdate?.hasUpdate
+                    ? `发现新版本 v${availableUpdate.latestVersion}，点击查看更新与关于信息`
+                    : '关于 HeyoSync、GitHub 主页与检查在线更新'
+                }
+              >
+                <svg
+                  width="13"
+                  height="13"
+                  viewBox="0 0 24 24"
+                  fill="currentColor"
+                  aria-hidden="true"
+                  style={{ flexShrink: 0, opacity: 0.85 }}
+                >
+                  <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.56-.29-5.25-1.28-5.25-5.7 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.08 11.08 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.43-2.7 5.4-5.27 5.69.41.36.78 1.07.78 2.15 0 1.55-.01 2.8-.01 3.18 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z" />
+                </svg>
+                {availableUpdate?.hasUpdate && <span className="update-dot" />}
+                <span>
+                  v{snapshot.version}
+                  {availableUpdate?.hasUpdate ? ' · 有新版本' : ''}
+                </span>
+              </button>
+            </div>
 
             {nicOpen && (
               <div className="nic-popover" role="dialog" aria-label="切换物理局域网网卡">
@@ -819,6 +913,14 @@ export function App() {
           refreshTick={diagRefreshTick}
           onClose={closeDiag}
           onQuickAction={handleDiagQuickAction}
+          onToast={showToast}
+        />
+
+        <AboutUpdateModal
+          open={aboutOpen}
+          initialUpdate={availableUpdate}
+          onUpdateFound={setAvailableUpdate}
+          onClose={closeAbout}
           onToast={showToast}
         />
 
@@ -888,12 +990,12 @@ export function App() {
             className={`toast-pill${toast.err ? ' err' : ''}`}
             role="status"
             onMouseEnter={clearToastTimer}
-            onMouseLeave={() => scheduleToastDismiss(toast.err ? 4500 : 2200)}
+            onMouseLeave={() => scheduleToastDismiss(toast.err || toast.onAction ? 4500 : 2200)}
           >
             <span className="toast-msg" title={toast.msg}>
               {toast.msg}
             </span>
-            {toast.err && (
+            {toast.err ? (
               <button
                 type="button"
                 className="toast-action"
@@ -901,7 +1003,15 @@ export function App() {
               >
                 {diagOpen ? '刷新体检' : '排查'}
               </button>
-            )}
+            ) : toast.onAction && toast.actionLabel ? (
+              <button
+                type="button"
+                className="toast-action"
+                onClick={toast.onAction}
+              >
+                {toast.actionLabel}
+              </button>
+            ) : null}
           </div>
         )}
       </div>

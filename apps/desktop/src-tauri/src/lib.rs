@@ -2,6 +2,7 @@ mod diagnostics;
 mod firewall;
 mod live_cast;
 mod tray;
+mod updater;
 
 use diagnostics::DiagnosticReport;
 use firewall::FirewallStatus;
@@ -1498,6 +1499,48 @@ async fn recover_system_audio(
     Ok(msg)
 }
 
+#[tauri::command]
+async fn get_app_meta() -> Result<updater::AppMetaInfo, String> {
+    Ok(updater::get_app_meta(EMBEDDED_TV_VERSION_CODE))
+}
+
+#[tauri::command]
+async fn set_update_mirror(prefix: String) -> Result<String, String> {
+    updater::set_update_mirror(&prefix)
+}
+
+#[tauri::command]
+async fn check_for_updates(auto_mode: Option<bool>) -> Result<Option<updater::UpdateCheckResult>, String> {
+    updater::check_for_updates(auto_mode.unwrap_or(false)).await
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+    info: updater::UpdateCheckResult,
+    mirror_override: Option<String>,
+) -> Result<(), String> {
+    updater::download_and_prepare_update(&app, info, mirror_override).await?;
+
+    // 替换重启前先优雅终止活跃投屏会话并强制恢复电脑系统音频，防止残留静音
+    let _ = stop_session(app.clone(), state).await;
+    let _ = heyosync_capture::force_recover_system_audio();
+    tray::ALLOW_APP_EXIT.store(true, Ordering::SeqCst);
+
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        app_clone.exit(0);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    updater::open_external_url(&url)
+}
+
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -1535,6 +1578,11 @@ pub fn run() {
             run_cast_diagnostics,
             classify_error,
             export_diagnostic_bundle,
+            get_app_meta,
+            set_update_mirror,
+            check_for_updates,
+            download_and_install_update,
+            open_external_url,
         ])
         .setup(|app| {
             tray::setup_tray(app.handle())?;
