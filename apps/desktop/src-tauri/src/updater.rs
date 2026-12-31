@@ -365,13 +365,73 @@ pub fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Option<Strin
     None
 }
 
-fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+fn build_http_client(
+    connect_secs: u64,
+    timeout_secs: u64,
+    use_system_proxy: bool,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
         .user_agent(format!("HeyoSync/{APP_VERSION} (Windows; +https://github.com/HeyoCode/HeyoSync)"))
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(timeout_secs))
+        .connect_timeout(Duration::from_secs(connect_secs))
+        .timeout(Duration::from_secs(timeout_secs));
+    if !use_system_proxy {
+        builder = builder.no_proxy();
+    }
+    builder
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
+}
+
+fn is_english_pref() -> bool {
+    get_saved_language().is_some_and(|l| l.eq_ignore_ascii_case("en"))
+}
+
+/// 优先遵循 Windows 系统代理（如 Clash/V2Ray），若代理连接失败则以短超时自动回退直连重试一次，并记录脱敏日志
+async fn send_get_with_proxy_fallback(
+    url: &str,
+    timeout_secs: u64,
+    accept_github_json: bool,
+) -> Result<reqwest::Response, String> {
+    let make_req = |client: &reqwest::Client| {
+        let mut req = client.get(url);
+        if accept_github_json {
+            req = req.header("Accept", "application/vnd.github+json");
+        }
+        req
+    };
+
+    let primary = build_http_client(8, timeout_secs, true)?;
+    match make_req(&primary).send().await {
+        Ok(resp) => Ok(resp),
+        Err(first_err) => {
+            heyosync_core::append_log_line(
+                "WARN",
+                "updater",
+                &format!("system-proxy request failed, retrying direct: {first_err}"),
+            );
+            let fallback_timeout = if timeout_secs > 30 { timeout_secs } else { 8 };
+            let direct = build_http_client(5, fallback_timeout, false)?;
+            make_req(&direct).send().await.map_err(|direct_err| {
+                heyosync_core::append_log_line(
+                    "WARN",
+                    "updater",
+                    &format!("direct fallback also failed: {direct_err}"),
+                );
+                let is_en = is_english_pref();
+                if first_err.is_timeout() || direct_err.is_timeout() {
+                    if is_en {
+                        "Timed out connecting to GitHub. Check your network/proxy, try a mirror, or open Releases manually.".to_string()
+                    } else {
+                        "连接 GitHub 超时，请检查网络或代理设置，也可尝试下方加速镜像或手动下载".to_string()
+                    }
+                } else if is_en {
+                    "Failed to connect to GitHub. Check your network/proxy or open Releases manually.".to_string()
+                } else {
+                    "连接 GitHub 失败，请检查网络/代理连接，或点击下方手动打开 Releases 页面".to_string()
+                }
+            })
+        }
+    }
 }
 
 fn now_unix_secs() -> u64 {
@@ -386,13 +446,7 @@ pub async fn check_for_updates(auto_mode: bool) -> Result<Option<UpdateCheckResu
     let mut persisted = load_persisted_state();
     let now = now_unix_secs();
 
-    let client = build_http_client(12)?;
-    let resp = client
-        .get(GITHUB_LATEST_API_URL)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|e| format!("连接 GitHub 检查更新失败（可尝试配置加速镜像或手动前往 Releases）: {e}"))?;
+    let resp = send_get_with_proxy_fallback(GITHUB_LATEST_API_URL, 12, true).await?;
 
     if !resp.status().is_success() {
         return Err(format!(
@@ -591,8 +645,6 @@ pub async fn download_and_prepare_update(
         },
     );
 
-    let client = build_http_client(180)?;
-
     // 安全红线：SHA256SUMS.txt 作为校验信任锚，严禁走第三方镜像站，必须直连官方 GitHub 源！
     let expected_hash = match info.expected_sha256 {
         Some(h) => h,
@@ -603,11 +655,9 @@ pub async fn download_and_prepare_update(
             if !is_official_release_download_url(sums_url) {
                 return Err("SHA256SUMS.txt 地址不在官方 GitHub 白名单内，已中止自动更新".into());
             }
-            let sums_resp = client
-                .get(sums_url)
-                .send()
+            let sums_resp = send_get_with_proxy_fallback(sums_url, 20, false)
                 .await
-                .map_err(|e| format!("直连官方源获取 SHA256SUMS.txt 失败（为防篡改不走镜像），请手动下载: {e}"))?;
+                .map_err(|e| format!("获取官方 SHA256SUMS.txt 失败（为防篡改不走镜像）：{e}"))?;
             if !sums_resp.status().is_success() {
                 return Err(format!("获取官方 SHA256SUMS.txt 返回 {}", sums_resp.status()));
             }
@@ -620,11 +670,9 @@ pub async fn download_and_prepare_update(
         }
     };
 
-    let resp = client
-        .get(&effective_url)
-        .send()
+    let resp = send_get_with_proxy_fallback(&effective_url, 180, false)
         .await
-        .map_err(|e| format!("下载更新包失败（可尝试切换加速镜像或手动下载）: {e}"))?;
+        .map_err(|e| format!("下载更新包失败（可尝试切换加速镜像或手动下载）：{e}"))?;
     if !resp.status().is_success() {
         return Err(format!(
             "下载服务器返回异常状态 {}（可切换其他加速镜像或直连重试）",
