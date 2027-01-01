@@ -9,7 +9,7 @@ pub fn match_brand(raw: &str) -> BrandSlug {
         BrandSlug::Sony
     } else if s.contains("hisense") || s.contains("vidda") || s.contains("海信") {
         BrandSlug::Hisense
-    } else if s.contains("lg") || s.contains("webos") {
+    } else if is_lg_device(&s) {
         BrandSlug::Lg
     } else if s.contains("tcl") || s.contains("ffalcon") || s.contains("雷鸟") {
         BrandSlug::Tcl
@@ -46,6 +46,13 @@ pub fn match_brand(raw: &str) -> BrandSlug {
     }
 }
 
+/// 严格按非字母数字边界匹配 LG / LGE 品牌缩写，避免误杀含 `lg` 子串的安卓盒子（如 DLG / Elgato）
+fn is_lg_device(s: &str) -> bool {
+    s.contains("webos")
+        || s.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == "lg" || tok == "lge")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -60,5 +67,14 @@ mod tests {
         assert_eq!(match_brand("Coocaa 75P31"), BrandSlug::Skyworth);
         assert_eq!(match_brand("Samsung QN90C Tizen"), BrandSlug::Samsung);
         assert_eq!(match_brand("Unknown Box"), BrandSlug::Generic);
+    }
+
+    #[test]
+    fn lg_word_boundary_avoids_false_positive_on_android_boxes() {
+        assert_eq!(match_brand("[LG] webOS TV OLED55C3"), BrandSlug::Lg);
+        assert_eq!(match_brand("LG-65G4"), BrandSlug::Lg);
+        assert_eq!(match_brand("LGE Smart TV"), BrandSlug::Lg);
+        assert_eq!(match_brand("Android Box DLG-800"), BrandSlug::Generic);
+        assert_eq!(match_brand("Elgato Capture Hub"), BrandSlug::Generic);
     }
 }

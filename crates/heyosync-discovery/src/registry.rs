@@ -103,6 +103,56 @@ impl DeviceRegistry {
         entry.adb_legacy_port = Some(port);
     }
 
+    /// 同步设置或清除传统 ADB 端口状态（收到明确 TCP RST 拒绝时清除陈旧开放标记）
+    pub fn set_adb_legacy_port(&mut self, ip: Ipv4Addr, port: Option<u16>) -> bool {
+        match port {
+            Some(p) => {
+                let entry = self.by_ip.entry(ip).or_insert_with(|| empty_device(ip));
+                if entry.adb_legacy_port != Some(p) {
+                    entry.adb_legacy_port = Some(p);
+                    self.save_persisted();
+                    true
+                } else {
+                    false
+                }
+            }
+            None => {
+                if let Some(entry) = self.by_ip.get_mut(&ip) {
+                    if entry.adb_legacy_port.is_some() || entry.adb_authorized {
+                        entry.adb_legacy_port = None;
+                        if entry.adb_tls_conn.is_none() && entry.adb_tls_pair.is_none() {
+                            entry.adb_authorized = false;
+                        }
+                        self.save_persisted();
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// 远程 ADB 部署成功后同步标记已授权状态、活跃端口与 TV 接收端在线
+    pub fn mark_adb_authorized(
+        &mut self,
+        ip: Ipv4Addr,
+        legacy_port: Option<u16>,
+        tls_conn_port: Option<u16>,
+    ) {
+        let entry = self.by_ip.entry(ip).or_insert_with(|| empty_device(ip));
+        entry.pinned = true;
+        entry.adb_authorized = true;
+        entry.has_tv_app = true;
+        entry.app_online = true;
+        if let Some(lp) = legacy_port {
+            entry.adb_legacy_port = Some(lp);
+        }
+        if let Some(tp) = tls_conn_port {
+            entry.adb_tls_conn = Some(tp);
+        }
+        self.save_persisted();
+    }
+
     /// 手动添加并探测一台电视 IP（组播受限兜底）
     pub async fn add_manual_ip(&mut self, ip: Ipv4Addr) -> TvDevice {
         let adb_open = probe_tcp_port(ip, 5555, Duration::from_millis(500)).await;
@@ -250,5 +300,22 @@ mod tests {
         assert_eq!(dev.app_version.as_deref(), Some("1.0.2"));
         assert_eq!(dev.adb_legacy_port, Some(5555));
         assert!(dev.dlna_av_transport.is_some());
+    }
+
+    #[test]
+    fn set_adb_legacy_port_updates_and_clears_cleanly() {
+        let ip = Ipv4Addr::new(192, 168, 1, 88);
+        let mut reg = DeviceRegistry::new_in_memory();
+
+        assert!(reg.set_adb_legacy_port(ip, Some(5555)));
+        assert!(!reg.set_adb_legacy_port(ip, Some(5555)));
+        reg.mark_adb_authorized(ip, Some(5555), None);
+        assert_eq!(reg.list()[0].adb_legacy_port, Some(5555));
+        assert!(reg.list()[0].adb_authorized);
+
+        assert!(reg.set_adb_legacy_port(ip, None));
+        assert_eq!(reg.list()[0].adb_legacy_port, None);
+        assert!(!reg.list()[0].adb_authorized);
+        assert!(!reg.set_adb_legacy_port(ip, None));
     }
 }

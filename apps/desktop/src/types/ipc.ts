@@ -117,6 +117,14 @@ export interface EmbeddedApkInfo {
   versionCode: number;
 }
 
+export interface AdbProbeResult {
+  ip: string;
+  port: number;
+  reachable: boolean;
+  latencyMs: number | null;
+  errorKind: 'refused' | 'timeout' | 'unreachable' | 'other' | null;
+}
+
 export interface DeployProgress {
   stage: string;
   percent: number;
@@ -266,7 +274,7 @@ export interface UpdateProgressEvent {
 }
 
 export const DEFAULT_SNAPSHOT: AppStateSnapshot = {
-  version: '0.2.0',
+  version: '0.2.1',
   hostLanIp: null,
   firewallAllowed: true,
   devices: [],
@@ -353,6 +361,8 @@ export const api = {
 
   // Phase 3：纯 Rust 新老全协议 ADB 远程装端与一键拉起
   getEmbeddedApkInfo: () => invoke<EmbeddedApkInfo>('get_embedded_apk_info'),
+  probeAdbPort: (ip: string, port?: number) =>
+    invoke<AdbProbeResult>('probe_adb_port', { ip, port: port ?? 5555 }),
   adbDeployTv: (req: {
     mode: '5555' | 'tls';
     ip: string;

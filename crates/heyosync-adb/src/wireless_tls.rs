@@ -116,7 +116,12 @@ pub async fn pair_wireless_adb(
     let addr = SocketAddr::from((ip, pair_port));
     let tcp = tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(addr))
         .await
-        .map_err(|_| AdbError::Pairing(format!("连接无线配对端口 {addr} 超时")))??;
+        .map_err(|_| AdbError::Pairing(format!("连接无线配对端口 {addr} 超时")))?
+        .map_err(|e| {
+            AdbError::Pairing(format!(
+                "连接无线配对端口 {addr} 失败（请确认电视 6 位配对码弹窗仍保持打开且端口未变）: {e}"
+            ))
+        })?;
     let _ = tcp.set_nodelay(true);
 
     let tls_cfg = build_adb_tls_config(identity)?;
@@ -183,7 +188,12 @@ pub async fn connect_wireless_tls(
     let addr = SocketAddr::from((ip, connect_port));
     let mut tcp = tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(addr))
         .await
-        .map_err(|_| AdbError::Protocol(format!("连接无线调试端口 {addr} 超时")))??;
+        .map_err(|_| AdbError::Protocol(format!("连接无线调试端口 {addr} 超时")))?
+        .map_err(|e| {
+            AdbError::Protocol(format!(
+                "连接 Android 11+ 无线调试端口 {addr} 失败（请核对无线调试主界面显示的连接端口）: {e}"
+            ))
+        })?;
     let _ = tcp.set_nodelay(true);
 
     // 按 AOSP 规范：发送 CNXN 或直接响应设备的 A_STLS 升级请求
@@ -227,9 +237,18 @@ async fn write_pairing_packet(
     hdr[0] = PAIRING_PROTOCOL_VERSION;
     hdr[1] = pkt_type;
     hdr[2..6].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-    stream.write_all(&hdr).await?;
-    stream.write_all(payload).await?;
-    stream.flush().await?;
+    stream
+        .write_all(&hdr)
+        .await
+        .map_err(|e| AdbError::Pairing(format!("发送无线配对数据失败（请确认电视配对弹窗未关闭）: {e}")))?;
+    stream
+        .write_all(payload)
+        .await
+        .map_err(|e| AdbError::Pairing(format!("发送无线配对负载失败: {e}")))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| AdbError::Pairing(format!("刷新无线配对通道失败: {e}")))?;
     Ok(())
 }
 
@@ -237,7 +256,12 @@ async fn read_pairing_packet(stream: &mut TlsStream<TcpStream>) -> Result<(u8, V
     let mut hdr = [0u8; PAIRING_HEADER_SIZE];
     tokio::time::timeout(Duration::from_secs(15), stream.read_exact(&mut hdr))
         .await
-        .map_err(|_| AdbError::Pairing("等待电视无线配对响应超时".into()))??;
+        .map_err(|_| AdbError::Pairing("等待电视无线配对响应超时".into()))?
+        .map_err(|e| {
+            AdbError::Pairing(format!(
+                "读取电视无线配对响应失败（请核对 6 位配对码并保持配对弹窗开启）: {e}"
+            ))
+        })?;
     let pkt_type = hdr[1];
     let len = u32::from_be_bytes(hdr[2..6].try_into().unwrap()) as usize;
     if len > 32 * 1024 {
@@ -246,6 +270,7 @@ async fn read_pairing_packet(stream: &mut TlsStream<TcpStream>) -> Result<(u8, V
     let mut payload = vec![0u8; len];
     tokio::time::timeout(Duration::from_secs(15), stream.read_exact(&mut payload))
         .await
-        .map_err(|_| AdbError::Pairing("读取电视无线配对负载超时".into()))??;
+        .map_err(|_| AdbError::Pairing("读取电视无线配对负载超时".into()))?
+        .map_err(|e| AdbError::Pairing(format!("读取电视无线配对负载中断: {e}")))?;
     Ok((pkt_type, payload))
 }

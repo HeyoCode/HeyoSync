@@ -18,11 +18,13 @@ export function TooltipProvider() {
       activeHost = target;
       tipEl.textContent = text;
       const r = target.getBoundingClientRect();
+      const tipW = tipEl.offsetWidth || 240;
+      const tipH = tipEl.offsetHeight || 34;
       const left = Math.min(
-        window.innerWidth - 266,
-        Math.max(10, r.left + r.width / 2 - 120),
+        Math.max(10, window.innerWidth - tipW - 10),
+        Math.max(10, r.left + r.width / 2 - tipW / 2),
       );
-      const top = r.top > 56 ? r.top - 42 : r.bottom + 10;
+      const top = r.top >= tipH + 14 ? r.top - tipH - 8 : r.bottom + 8;
       tipEl.style.left = `${left}px`;
       tipEl.style.top = `${top}px`;
       tipEl.classList.add('show');

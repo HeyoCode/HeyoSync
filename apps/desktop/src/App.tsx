@@ -1107,6 +1107,10 @@ export function App() {
           selectedDevice={selectedDevice}
           onClose={closeAdb}
           onToast={showToast}
+          onSwitchCastMode={(target) => {
+            setAdbOpen(false);
+            setView(target);
+          }}
         />
 
         <DiagnosticsModal

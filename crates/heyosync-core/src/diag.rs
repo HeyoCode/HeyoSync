@@ -27,10 +27,40 @@ pub struct TroubleshootHint {
 pub fn classify_cast_failure(raw_error: &str) -> TroubleshootHint {
     let lower = raw_error.to_ascii_lowercase();
 
+    // 1. 优先识别 ADB 远程安装、无线配对与电视网络调试错误（避免其中包含的“端口”或“超时”被误判为本机端口冲突/防火墙）
+    if lower.contains("adb")
+        || lower.contains("网络调试")
+        || lower.contains("无线调试")
+        || lower.contains("无线配对")
+        || lower.contains("配对码")
+        || lower.contains("一律允许")
+        || lower.contains("install_failed")
+        || lower.contains("电视端安装未完成")
+        || lower.contains("a_stls")
+        || lower.contains("stls")
+        || lower.contains(":5555")
+    {
+        return TroubleshootHint {
+            code: "ADB_HANDSHAKE".into(),
+            title: "电视 ADB 远程安装未开启、未授权或受固件限制".into(),
+            cause: "电视未开启网络/无线调试、遥控器尚未点「一律允许」，或无线配对 6 位码弹窗已关闭作废。".into(),
+            suggestions: vec![
+                "点击「重新打开 ADB 安装」，对照当前电视品牌教程开启 ADB 调试与允许安装未知来源应用。".into(),
+                "传统 5555 电视：观察电视屏幕是否弹出调试授权框，勾选「一律允许」并按确定后重试。".into(),
+                "Android 11+ 电视：不要退出无线配对弹窗（退出后端口和 6 位码立即作废），并区分连接端口与配对端口。".into(),
+            ],
+            quick_action: Some("open_adb".into()),
+            quick_action_label: Some("重新打开 ADB 安装".into()),
+        };
+    }
+
+    // 2. 精确匹配本机服务端口绑定占用（不使用泛化的 `contains("端口")`，防止误伤远端端口连接错误）
     if lower.contains("addrinuse")
-        || lower.contains("端口")
         || lower.contains("10048")
         || lower.contains("bind")
+        || lower.contains("地址已在使用")
+        || lower.contains("端口被占用")
+        || lower.contains("端口占用")
     {
         return TroubleshootHint {
             code: "PORT_OCCUPIED".into(),
@@ -92,26 +122,6 @@ pub fn classify_cast_failure(raw_error: &str) -> TroubleshootHint {
             ],
             quick_action: Some("open_adb".into()),
             quick_action_label: Some("一键 ADB 装端".into()),
-        };
-    }
-
-    if lower.contains("adb")
-        || lower.contains("配对码")
-        || lower.contains("一律允许")
-        || lower.contains("install_failed")
-        || lower.contains("stls")
-    {
-        return TroubleshootHint {
-            code: "ADB_HANDSHAKE".into(),
-            title: "电视 ADB 远程安装未授权或受固件限制".into(),
-            cause: "电视未开启网络调试、遥控器尚未点「一律允许」，或无线配对 6 位码已刷新过期。".into(),
-            suggestions: vec![
-                "传统 5555 电视：观察电视屏幕是否弹出调试授权框，勾选始终允许并点确定后重试。".into(),
-                "Android 11+ 电视：不要退出无线配对弹窗（退出后端口和 6 位码立即作废），同时核对连接端口。".into(),
-                "若品牌固件彻底锁死静默安装，可先使用免装「网页码」或「推影片」。".into(),
-            ],
-            quick_action: Some("open_adb".into()),
-            quick_action_label: Some("重新打开 ADB 安装".into()),
         };
     }
 
@@ -263,5 +273,21 @@ mod tests {
 
         let adb = classify_cast_failure("ADB 安装未完成: INSTALL_FAILED_USER_RESTRICTED");
         assert_eq!(adb.code, "ADB_HANDSHAKE");
+    }
+
+    #[test]
+    fn adb_and_wireless_pairing_errors_never_misclassify_as_port_occupied_or_firewall() {
+        let pair_timeout =
+            classify_cast_failure("Android 11+ 无线配对失败: 连接无线配对端口 192.168.1.50:37123 超时");
+        assert_eq!(pair_timeout.code, "ADB_HANDSHAKE");
+        assert_eq!(pair_timeout.quick_action.as_deref(), Some("open_adb"));
+
+        let legacy_timeout =
+            classify_cast_failure("ADB 协议错误: 连接 192.168.1.50:5555 超时，请确认电视已开启网络调试");
+        assert_eq!(legacy_timeout.code, "ADB_HANDSHAKE");
+
+        let tls_fail =
+            classify_cast_failure("ADB 协议错误: A_STLS TLS 1.3 握手失败（请确认已完成 6 位码配对）");
+        assert_eq!(tls_fail.code, "ADB_HANDSHAKE");
     }
 }

@@ -573,6 +573,136 @@ async fn get_embedded_apk_info(app: AppHandle) -> Result<EmbeddedApkInfo, String
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdbProbeResult {
+    pub ip: String,
+    pub port: u16,
+    pub reachable: bool,
+    pub latency_ms: Option<u32>,
+    /// "refused" | "timeout" | "unreachable" | "other"
+    pub error_kind: Option<String>,
+}
+
+/// 纯 TCP 握手无侵入探测电视 ADB 端口（不发送任何 ADB 协议字节，绝不误触发电视授权弹窗）
+/// 注：Windows Winsock 收到远端 RST 后会进行约 ~2.0s 的内部重试才上抛 ConnectionRefused，
+/// 因此默认使用 3000ms 超时窗口（留足 ~1s 安全余量）以精准区分「端口未开放 (refused)」与「设备离线/IP 错误 (timeout)」；
+/// 已开启端口在局域网内通常 2~20ms 即刻返回。
+async fn probe_tcp_adb_port(ip: Ipv4Addr, port: u16) -> AdbProbeResult {
+    probe_tcp_adb_port_with_timeout(ip, port, Duration::from_millis(3000)).await
+}
+
+async fn probe_tcp_adb_port_with_timeout(
+    ip: Ipv4Addr,
+    port: u16,
+    timeout: Duration,
+) -> AdbProbeResult {
+    let addr = std::net::SocketAddr::from((ip, port));
+    let started = Instant::now();
+    match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await {
+        Ok(Ok(stream)) => {
+            drop(stream);
+            AdbProbeResult {
+                ip: ip.to_string(),
+                port,
+                reachable: true,
+                latency_ms: Some(started.elapsed().as_millis().min(u32::MAX as u128) as u32),
+                error_kind: None,
+            }
+        }
+        Ok(Err(err)) => {
+            let kind = match err.kind() {
+                std::io::ErrorKind::ConnectionRefused => "refused",
+                std::io::ErrorKind::HostUnreachable | std::io::ErrorKind::NetworkUnreachable => {
+                    "unreachable"
+                }
+                std::io::ErrorKind::TimedOut => "timeout",
+                _ => "other",
+            };
+            AdbProbeResult {
+                ip: ip.to_string(),
+                port,
+                reachable: false,
+                latency_ms: None,
+                error_kind: Some(kind.to_string()),
+            }
+        }
+        Err(_) => AdbProbeResult {
+            ip: ip.to_string(),
+            port,
+            reachable: false,
+            latency_ms: None,
+            error_kind: Some("timeout".to_string()),
+        },
+    }
+}
+
+fn parse_adb_probe_args(ip: &str, port: Option<u16>) -> Result<(Ipv4Addr, u16), String> {
+    let parsed_ip: Ipv4Addr = ip
+        .trim()
+        .parse()
+        .map_err(|_| "请输入有效的电视 IPv4 地址".to_string())?;
+    let target_port = port.unwrap_or(5555);
+    if target_port == 0 {
+        return Err("请输入 1~65535 范围内的有效端口号".to_string());
+    }
+    Ok((parsed_ip, target_port))
+}
+
+#[tauri::command]
+async fn probe_adb_port(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+    ip: String,
+    port: Option<u16>,
+) -> Result<AdbProbeResult, String> {
+    let (parsed_ip, target_port) = parse_adb_probe_args(&ip, port)?;
+
+    let result = probe_tcp_adb_port(parsed_ip, target_port).await;
+    if target_port == 5555 {
+        let desired = if result.reachable {
+            Some(Some(target_port))
+        } else if result.error_kind.as_deref() == Some("refused") {
+            // 收到明确的 TCP RST 拒绝：同步清除 registry 与 snapshot 中陈旧的 5555 开放标记
+            Some(None)
+        } else {
+            None
+        };
+
+        if let Some(next_port) = desired {
+            let reg_changed = state
+                .registry
+                .lock()
+                .await
+                .set_adb_legacy_port(parsed_ip, next_port);
+            let mut snap_changed = false;
+            {
+                let mut snap = state.snapshot.lock().await;
+                for dev in &mut snap.devices {
+                    if dev.ip == parsed_ip {
+                        if dev.adb_legacy_port != next_port {
+                            dev.adb_legacy_port = next_port;
+                            snap_changed = true;
+                        }
+                        if next_port.is_none()
+                            && dev.adb_tls_conn.is_none()
+                            && dev.adb_tls_pair.is_none()
+                            && dev.adb_authorized
+                        {
+                            dev.adb_authorized = false;
+                            snap_changed = true;
+                        }
+                    }
+                }
+            }
+            if reg_changed || snap_changed {
+                state.emit_snapshot(&app).await;
+            }
+        }
+    }
+    Ok(result)
+}
+
 #[tauri::command]
 async fn adb_deploy_tv(
     app: AppHandle,
@@ -586,8 +716,26 @@ async fn adb_deploy_tv(
         .trim()
         .parse()
         .map_err(|_| "请输入有效的电视 IPv4 地址".to_string())?;
+    if req.port == 0 {
+        return Err("请输入 1~65535 范围内的有效连接端口".to_string());
+    }
 
-    let target = if req.mode == "tls" {
+    let is_tls = req.mode == "tls";
+    let target = if is_tls {
+        if req.pair_port == Some(0) {
+            return Err("请输入 1~65535 范围内的有效无线配对端口".to_string());
+        }
+        let has_pair_port = req.pair_port.is_some();
+        let has_pair_code = req
+            .pair_code
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_pair_port != has_pair_code {
+            return Err(
+                "使用无线配对时，请同时填写配对端口与 6 位配对码；若已配对过请将两者同时留空"
+                    .to_string(),
+            );
+        }
         AdbTarget::WirelessTls {
             ip,
             connect_port: req.port,
@@ -615,14 +763,26 @@ async fn adb_deploy_tv(
         }
     };
 
-    // 部署并拉起后，自动刷新一次设备发现让新上线的 HeyoSync TV 立刻出现在顶部灵动胶囊中
+    // 部署并拉起后，持久化已授权标记、刷新设备发现，并在未选设备时自动选中该电视
     let devices = {
         let mut reg = state.registry.lock().await;
         let _ = reg.add_manual_ip(ip).await;
+        reg.mark_adb_authorized(
+            ip,
+            (!is_tls).then_some(req.port),
+            is_tls.then_some(req.port),
+        );
         reg.refresh_scan().await
     };
+    let pref = *state.preferred_lan_ip.lock().await;
     {
         let mut snap = state.snapshot.lock().await;
+        if snap.selected_device_id.is_none() {
+            if let Some(found) = devices.iter().find(|d| d.ip == ip) {
+                snap.selected_device_id = Some(found.id.clone());
+                snap.host_lan_ip = pick_lan_ip_for_target(Some(ip), pref).map(|i| i.to_string());
+            }
+        }
         snap.devices = devices;
     }
     state.emit_snapshot(&app).await;
@@ -1708,6 +1868,7 @@ pub fn run() {
             check_and_fix_firewall,
             recover_system_audio,
             get_embedded_apk_info,
+            probe_adb_port,
             adb_deploy_tv,
             prepare_ports,
             run_cast_diagnostics,
@@ -1884,4 +2045,68 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn probe_tcp_adb_port_detects_open_listener() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind local listener");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let accept_task = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+
+        let res = probe_tcp_adb_port(Ipv4Addr::LOCALHOST, port).await;
+        let _ = accept_task.await;
+
+        assert!(res.reachable);
+        assert_eq!(res.port, port);
+        assert!(res.latency_ms.is_some());
+        assert!(res.error_kind.is_none());
+    }
+
+    #[tokio::test]
+    async fn probe_tcp_adb_port_reports_refused_on_closed_port() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind ephemeral port");
+        let closed_port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+
+        let res = probe_tcp_adb_port(Ipv4Addr::LOCALHOST, closed_port).await;
+        assert!(!res.reachable);
+        assert_eq!(res.port, closed_port);
+        assert!(res.latency_ms.is_none());
+        assert_eq!(res.error_kind.as_deref(), Some("refused"));
+    }
+
+    #[tokio::test]
+    async fn validates_adb_probe_args_and_timeout_branch() {
+        assert!(parse_adb_probe_args("not-an-ip", Some(5555)).is_err());
+        assert!(parse_adb_probe_args("192.168.1.999", None).is_err());
+        assert!(parse_adb_probe_args("192.168.1.10", Some(0)).is_err());
+        assert_eq!(
+            parse_adb_probe_args(" 192.168.1.10 ", None).expect("valid default port"),
+            (Ipv4Addr::new(192, 168, 1, 10), 5555)
+        );
+
+        // RFC 5737 TEST-NET-1 不可路由黑洞地址，使用极短 40ms 窗口稳定验证 timeout 分支
+        let res = probe_tcp_adb_port_with_timeout(
+            Ipv4Addr::new(192, 0, 2, 1),
+            5555,
+            Duration::from_millis(40),
+        )
+        .await;
+        assert!(!res.reachable);
+        assert!(matches!(
+            res.error_kind.as_deref(),
+            Some("timeout") | Some("unreachable")
+        ));
+    }
 }
