@@ -6,15 +6,15 @@ license.workspace = true
 
 [dependencies]
 axum = "0.8"
-bytes = "1"
+bytes.workspace = true
 futures-util = "0.3"
 heyosync-core = { path = "../heyosync-core" }
 quick-xml = "0.37"
 reqwest = { version = "0.12", default-features = false, features = ["charset"] }
 serde.workspace = true
 serde_json.workspace = true
+socket2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["io"] }
-tracing.workspace = true
 uuid.workspace = true

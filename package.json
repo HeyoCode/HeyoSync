@@ -1,13 +1,14 @@
 {
   "name": "heyosync-monorepo",
   "private": true,
-  "version": "0.1.2",
+  "version": "0.2.0",
   "packageManager": "pnpm@10.13.1",
   "scripts": {
     "dev:desktop": "pnpm --filter @heyosync/desktop tauri dev",
     "build:desktop": "pnpm --filter @heyosync/desktop tauri build",
     "build:web": "pnpm --filter @heyosync/desktop build",
     "check:rust": "cargo check --workspace",
+    "lint:rust": "cargo clippy --workspace --all-targets -- -D warnings",
     "test:rust": "cargo test --workspace"
   }
 }

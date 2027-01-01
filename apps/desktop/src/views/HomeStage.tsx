@@ -33,12 +33,12 @@ export function HomeStage({ castMode, activeTitle, webViewers, onOpenView }: Hom
 
   const hoverIn = (el: HTMLButtonElement) => {
     if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-    gsap.to(el, { y: -4, scale: 1.015, duration: 0.22, ease: 'power2.out' });
+    gsap.to(el, { y: -4, scale: 1.015, duration: 0.22, ease: 'power2.out', overwrite: 'auto' });
   };
 
   const hoverOut = (el: HTMLButtonElement) => {
     if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-    gsap.to(el, { y: 0, scale: 1, duration: 0.22, ease: 'power2.out' });
+    gsap.to(el, { y: 0, scale: 1, duration: 0.22, ease: 'power2.out', overwrite: 'auto' });
   };
 
   const isScreenLive = castMode === 'screen-live' || castMode === 'web-receiver';

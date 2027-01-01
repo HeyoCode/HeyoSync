@@ -18,7 +18,7 @@ use tauri::{AppHandle, Emitter};
 
 pub const APP_NAME: &str = "HeyoSync";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const EMBEDDED_TV_VERSION: &str = "0.1.5";
+pub const EMBEDDED_TV_VERSION: &str = "0.1.7";
 pub const AUTHOR_NAME: &str = "Heyo";
 pub const LICENSE_NAME: &str = "MIT License";
 pub const GITHUB_REPO_URL: &str = "https://github.com/HeyoCode/HeyoSync";
@@ -509,11 +509,10 @@ fn emit_progress(
     total_bytes: u64,
     message: impl Into<String>,
 ) {
-    let percent = if total_bytes > 0 {
-        ((downloaded_bytes.saturating_mul(100)) / total_bytes).min(100) as u8
-    } else {
-        0
-    };
+    let percent = downloaded_bytes
+        .saturating_mul(100)
+        .checked_div(total_bytes)
+        .map_or(0, |v| v.min(100) as u8);
     let _ = app.emit(
         "heyosync://update-progress",
         UpdateProgressEvent {

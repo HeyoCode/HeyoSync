@@ -72,9 +72,12 @@ pub fn resolve_control_url(base_url: &str, control_path: &str) -> String {
 
     if trimmed.starts_with('/') {
         format!("{origin}{trimmed}")
+    } else if base_url.len() > origin.len() {
+        let path_part = &base_url[origin.len()..];
+        let sub_dir = path_part.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        format!("{origin}{sub_dir}/{trimmed}")
     } else {
-        let dir = base_url.rsplit_once('/').map(|(d, _)| d).unwrap_or(origin);
-        format!("{dir}/{trimmed}")
+        format!("{origin}/{trimmed}")
     }
 }
 
@@ -329,6 +332,11 @@ mod tests {
         assert_eq!(
             dev.rendering_control_url.as_deref(),
             Some("http://192.168.1.42:49152/upnp/control/RenderingControl1")
+        );
+        // 验证无尾斜杠 URLBase 拼接相对路径绝不误切 scheme 中的双斜杠
+        assert_eq!(
+            resolve_control_url("http://192.168.1.42:49152", "control/AVTransport1"),
+            "http://192.168.1.42:49152/control/AVTransport1"
         );
     }
 }

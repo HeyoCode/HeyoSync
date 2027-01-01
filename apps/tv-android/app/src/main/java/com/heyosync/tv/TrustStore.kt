@@ -14,13 +14,14 @@ class TrustStore(context: Context) {
         context.getSharedPreferences("heyosync_tv_prefs", Context.MODE_PRIVATE)
 
     var requirePinForNewClient: Boolean
-        get() = prefs.getBoolean(KEY_REQUIRE_PIN, true)
-        set(value) = prefs.edit().putBoolean(KEY_REQUIRE_PIN, value).apply()
+        @Synchronized get() = prefs.getBoolean(KEY_REQUIRE_PIN, true)
+        @Synchronized set(value) = prefs.edit().putBoolean(KEY_REQUIRE_PIN, value).apply()
 
     var autoStartOnBoot: Boolean
-        get() = prefs.getBoolean(KEY_AUTO_BOOT, false)
-        set(value) = prefs.edit().putBoolean(KEY_AUTO_BOOT, value).apply()
+        @Synchronized get() = prefs.getBoolean(KEY_AUTO_BOOT, false)
+        @Synchronized set(value) = prefs.edit().putBoolean(KEY_AUTO_BOOT, value).apply()
 
+    @Synchronized
     fun isTrusted(clientId: String, pubkeyFp: String): Boolean {
         if (!requirePinForNewClient) return true
         val key = makeEntry(clientId, pubkeyFp)
@@ -28,16 +29,19 @@ class TrustStore(context: Context) {
         return set.contains(key)
     }
 
+    @Synchronized
     fun trustClient(clientId: String, pubkeyFp: String) {
         val current = (prefs.getStringSet(KEY_TRUSTED_SET, emptySet()) ?: emptySet()).toMutableSet()
         current.add(makeEntry(clientId, pubkeyFp))
         prefs.edit().putStringSet(KEY_TRUSTED_SET, current).apply()
     }
 
+    @Synchronized
     fun trustedCount(): Int {
         return (prefs.getStringSet(KEY_TRUSTED_SET, emptySet()) ?: emptySet()).size
     }
 
+    @Synchronized
     fun clearAllTrusted() {
         prefs.edit().remove(KEY_TRUSTED_SET).apply()
     }

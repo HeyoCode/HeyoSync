@@ -8,7 +8,7 @@ license.workspace = true
 aes-gcm = "0.10"
 base64 = "0.22"
 curve25519-dalek = "4"
-dirs = "6"
+dirs.workspace = true
 hkdf = "0.12"
 rand = "0.8"
 rcgen = { version = "0.13", default-features = false, features = ["pem", "crypto", "ring"] }

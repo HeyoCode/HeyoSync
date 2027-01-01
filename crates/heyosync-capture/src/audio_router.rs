@@ -1,6 +1,6 @@
 //! 双层合规防回声音频路由协调器：
-//! 1) 优先免驱 Process Loopback 上游截获 + 本地物理扬声器静音（带 200ms 非零探活）；
-//! 2) 无音箱台式机或探活归零声卡无缝回退本机已装合法 VirtualAudioSink（IPolicyConfig 切全局默认）；
+//! 1) 优先免驱 Process Loopback 上游截获 + 本地物理扬声器静音（零阻塞瞬时生效）；
+//! 2) 无音箱台式机无缝回退本机已装合法 VirtualAudioSink（IPolicyConfig 切全局默认）；
 //! 3) 全程由 AudioGuard 三级防失声落盘保护。
 
 use crate::audio_guard::{set_endpoint_mute, AudioGuardHandle, AudioRecoveryRecord};
@@ -12,7 +12,6 @@ use crate::audio_virtual::{
     set_global_default_playback_device, VirtualAudioSink,
 };
 use heyosync_core::AudioRouteMode;
-use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct AudioRouterInfo {
@@ -86,9 +85,9 @@ impl ActiveAudioRouter {
         // === AudioRouteMode::TvOnly（V1 核心防回声双层策略） ===
         let orig_default = get_default_playback_device_id();
 
-        // 第 1 层：存在物理默认播放设备时，优先免驱 Process Loopback + 物理扬声器软静音 + 200ms 探活
+        // 第 1 层：存在物理默认播放设备时，优先免驱 Process Loopback + 物理扬声器软静音（零阻塞立即生效）
         if let Some(ref phys_id) = orig_default {
-            if let Ok(mut proc_stream) = crate::audio_loopback::WasapiLoopbackStream::open(target, None) {
+            if let Ok(proc_stream) = crate::audio_loopback::WasapiLoopbackStream::open(target, None) {
                 if proc_stream.is_process_loopback() {
                     if let Ok(orig_muted) = set_endpoint_mute(Some(phys_id), true) {
                         let guard = AudioGuardHandle::arm(AudioRecoveryRecord {
@@ -98,20 +97,7 @@ impl ActiveAudioRouter {
                             switched_default_device: false,
                             pid: std::process::id(),
                         });
-
-                        // 短窗口 200ms 探活（仅用于验证接口未抛错且正常工作；无声音播放时静默属正常）
-                        let probe_end = Instant::now() + Duration::from_millis(200);
-                        let mut peak_rms = 0.0f32;
-                        while Instant::now() < probe_end {
-                            for f in proc_stream.poll_frames(0, false) {
-                                peak_rms = peak_rms.max(f.rms);
-                            }
-                            std::thread::sleep(Duration::from_millis(20));
-                        }
-                        tracing::info!(
-                            "免驱 Process Loopback + 本机静音已生效（200ms 探活峰值 RMS={:.4}）",
-                            peak_rms
-                        );
+                        tracing::info!("免驱 Process Loopback + 本机静音已即时生效");
 
                         // 若成功进入进程级上游截获，直接生效零驱动防回声
                         let label = if isolate_pid.is_some() {
@@ -213,17 +199,23 @@ impl ActiveAudioRouter {
         }
     }
 
-    /// 拉取待编码的 48kHz Stereo 1024-sample PCM 帧（黑屏遮罩或电视静音时自动下发静音帧保活）
+    /// 拉取待编码的 48kHz Stereo 1024-sample PCM 帧
     pub fn poll(&mut self, pts_us: u64, privacy_masked: bool) -> Vec<CapturedAudioFrame> {
+        self.poll_sized(pts_us, privacy_masked, AAC_FRAME_SAMPLES)
+    }
+
+    /// 按指定立体声采样帧长（LPCM 480 = 10ms 或 AAC 1024）拉取高保真音频帧
+    pub fn poll_sized(
+        &mut self,
+        pts_us: u64,
+        privacy_masked: bool,
+        frame_samples: usize,
+    ) -> Vec<CapturedAudioFrame> {
         let mute_out = self.silence_only || privacy_masked;
         if let Some(ref mut s) = self.stream {
-            s.poll_frames(pts_us, mute_out)
+            s.poll_frames_sized(pts_us, mute_out, frame_samples)
         } else {
-            vec![CapturedAudioFrame {
-                pts_us,
-                pcm_i16: vec![0i16; AAC_FRAME_SAMPLES * 2],
-                rms: 0.0,
-            }]
+            Vec::new()
         }
     }
 

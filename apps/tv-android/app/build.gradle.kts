@@ -12,8 +12,8 @@ android {
         // 向下兼容 Android 5.0+ (API 21)，覆盖国内大量在役 Android 5.x/6.x 老款智能电视与盒子
         minSdk = 21
         targetSdk = 34
-        versionCode = 6
-        versionName = "0.1.5"
+        versionCode = 8
+        versionName = "0.1.7"
 
         // 严格锁定双 ARM ABI，严禁打入 x86/x86_64 导致 APK 膨胀突破 14MB 红线
         ndk {
@@ -57,7 +57,6 @@ android {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
     // Jetpack Media3：4K MKV 原画直推、多音轨与内/外挂 .srt/.ass 字幕渲染
     implementation("androidx.media3:media3-exoplayer:1.4.1")

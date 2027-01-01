@@ -56,6 +56,7 @@
     unsupported: function(m){ return 'Unsupported stream format: ' + m; },
     initErr: function(m){ return 'Decoder buffer init failed: ' + m; },
     connecting: 'Connecting low-latency stream…',
+    hevcOnly: 'PC is streaming in Hardware HEVC (H.265) directly to HeyoSync TV. To watch in a web browser, switch to "Web Direct" mode on PC.',
     stopped: 'Casting stopped on PC. This one-time link has expired.',
     disconnected: 'Disconnected from PC (casting stopped or network interrupted).'
   } : {
@@ -70,6 +71,7 @@
     unsupported: function(m){ return '浏览器不支持流格式：' + m; },
     initErr: function(m){ return '初始化解码缓冲区失败：' + m; },
     connecting: '正在建立低延迟连接…',
+    hevcOnly: '当前电脑正以硬件 HEVC (H.265) 超清直连电视，浏览器暂不支持此私有直连流；如需网页观看请在电脑端选择「网页免装」通道。',
     stopped: '电脑端已停止本次投屏，链接已自动失效。',
     disconnected: '与电脑的连接已断开（可能已停止投屏或网络波动）。'
   };
@@ -92,7 +94,7 @@
     return;
   }
 
-  let ws = null, ms = null, sb = null, queue = [], started = false, mimeStr = '';
+  let ws = null, ms = null, sb = null, queue = [], started = false, mimeStr = '', terminalHandled = false, binCount = 0;
 
   function flushQueue() {
     if (!sb || sb.updating || queue.length === 0) return;
@@ -115,10 +117,25 @@
 
   function catchUpLatency() {
     if (!video || !sb || sb.buffered.length === 0) return;
-    const end = sb.buffered.end(sb.buffered.length - 1);
+    const rangeIdx = sb.buffered.length - 1;
+    const start = sb.buffered.start(rangeIdx);
+    const end = sb.buffered.end(rangeIdx);
+    // 新观众中途切入共享流时，第一时间将播放游标对齐至最新实时边缘
+    if (video.currentTime < start) {
+      video.currentTime = Math.max(start, end - 0.05);
+      video.playbackRate = 1.0;
+      return;
+    }
     const lag = end - video.currentTime;
-    if (lag > 0.50) {
-      video.currentTime = Math.max(0, end - 0.12);
+    if (lag > 0.52) {
+      video.currentTime = Math.max(start, end - 0.08);
+      video.playbackRate = 1.0;
+    } else if (lag > 0.16) {
+      // 人耳无感 1.04x 保音高柔性追帧，彻底消除硬切 currentTime 导致的画面顿挫与爆音
+      if ('preservesPitch' in video) video.preservesPitch = true;
+      if (video.playbackRate !== 1.04) video.playbackRate = 1.04;
+    } else if (lag < 0.09 && video.playbackRate !== 1.0) {
+      video.playbackRate = 1.0;
     }
     hudText.textContent = T.buf(Math.round(Math.max(0, lag) * 1000));
   }
@@ -126,8 +143,13 @@
   function setupMediaSource(codecMime) {
     mimeStr = codecMime;
     if (!MediaSource.isTypeSupported(codecMime)) {
+      terminalHandled = true;
       statusMsg.className = 'err';
       statusMsg.textContent = T.unsupported(codecMime);
+      playBtn.style.display = 'none';
+      if (document.fullscreenElement && document.exitFullscreen) {
+        document.exitFullscreen().catch(function(){});
+      }
       return;
     }
     ms = new MediaSource();
@@ -167,7 +189,18 @@
           const msg = JSON.parse(ev.data);
           if (msg.type === 'codec' && msg.mime) {
             setupMediaSource(msg.mime);
+          } else if (msg.type === 'hevc_tv_only') {
+            terminalHandled = true;
+            hud.style.display = 'none';
+            gate.style.display = 'flex';
+            statusMsg.className = '';
+            statusMsg.textContent = T.hevcOnly;
+            playBtn.style.display = 'none';
+            if (document.fullscreenElement && document.exitFullscreen) {
+              document.exitFullscreen().catch(function(){});
+            }
           } else if (msg.type === 'stopped') {
+            terminalHandled = true;
             gate.style.display = 'flex';
             statusMsg.textContent = T.stopped;
             playBtn.style.display = 'none';
@@ -175,11 +208,12 @@
         } catch (_) {}
         return;
       }
-      // 收到二进制 fMP4 分片
+      // 收到二进制 fMP4 分片（第 1 包为 ftyp+moov 初始化段，第 2 包起为真实媒体帧再切屏防黑闪）
+      binCount++;
       if (queue.length > 25) queue.splice(0, queue.length - 10);
       queue.push(new Uint8Array(ev.data));
       flushQueue();
-      if (gate.style.display !== 'none') {
+      if (binCount >= 2 && gate.style.display !== 'none' && !terminalHandled) {
         gate.style.display = 'none';
         hud.style.display = 'inline-flex';
         video.muted = false;
@@ -193,8 +227,10 @@
     ws.onclose = function() {
       hud.style.display = 'none';
       gate.style.display = 'flex';
-      statusMsg.textContent = T.disconnected;
       playBtn.style.display = 'none';
+      if (!terminalHandled) {
+        statusMsg.textContent = T.disconnected;
+      }
     };
   }
 

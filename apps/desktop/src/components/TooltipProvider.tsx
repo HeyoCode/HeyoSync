@@ -10,10 +10,12 @@ export function TooltipProvider() {
   useEffect(() => {
     const tipEl = tipRef.current;
     if (!tipEl) return;
+    let activeHost: HTMLElement | null = null;
 
     const showTip = (target: HTMLElement) => {
       const text = target.getAttribute('data-tip');
       if (!text) return;
+      activeHost = target;
       tipEl.textContent = text;
       const r = target.getBoundingClientRect();
       const left = Math.min(
@@ -27,29 +29,42 @@ export function TooltipProvider() {
     };
 
     const hideTip = () => {
+      activeHost = null;
       tipEl.classList.remove('show');
     };
 
     const onOver = (e: PointerEvent) => {
       const host = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-tip]');
-      if (host) showTip(host);
+      if (host) {
+        showTip(host);
+      } else if (activeHost) {
+        hideTip();
+      }
     };
 
     const onOut = (e: PointerEvent) => {
       const from = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-tip]');
       const to = (e.relatedTarget as HTMLElement | null)?.closest<HTMLElement>('[data-tip]');
-      if (from && from !== to) hideTip();
+      if ((from && from !== to) || (activeHost && !activeHost.isConnected)) {
+        hideTip();
+      }
     };
-
-    const onDown = () => hideTip();
 
     document.addEventListener('pointerover', onOver);
     document.addEventListener('pointerout', onOut);
-    document.addEventListener('pointerdown', onDown);
+    document.addEventListener('pointerdown', hideTip);
+    document.addEventListener('keydown', hideTip);
+    document.addEventListener('wheel', hideTip, { passive: true });
+    document.addEventListener('scroll', hideTip, true);
+    window.addEventListener('blur', hideTip);
     return () => {
       document.removeEventListener('pointerover', onOver);
       document.removeEventListener('pointerout', onOut);
-      document.removeEventListener('pointerdown', onDown);
+      document.removeEventListener('pointerdown', hideTip);
+      document.removeEventListener('keydown', hideTip);
+      document.removeEventListener('wheel', hideTip);
+      document.removeEventListener('scroll', hideTip, true);
+      window.removeEventListener('blur', hideTip);
     };
   }, []);
 

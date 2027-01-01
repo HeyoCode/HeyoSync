@@ -4,6 +4,7 @@ import android.app.Activity
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.MediaFormat
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -22,9 +23,9 @@ import org.json.JSONObject
 
 /**
  * HeyoSync TV 纯前台单 Activity 主入口：
- * - 零后台常驻服务、无悬浮窗抢屏权限，退出即释放全部内存；
- * - 10 英尺遥控器友好深色防刺眼待机页 + 首次陌生电脑 4 位 PIN 确认浮层；
- * - 支持 50~150ms 超低延迟实时投屏（SurfaceView + 黑屏遮罩）与 4K MKV 原画直推（Media3 + 4 秒自动隐退 HUD）。
+ * - 零后台常驻服务、无悬浮窗抢屏权限，退后台自动停播、退出即释放全部内存；
+ * - 所有解码器与播放器生命周期严格收敛在主线程串行编排，校验 Surface.isValid，支持硬解异常自动重建自愈；
+ * - 支持 50~150ms 超低延迟原生 2K/4K 实时投屏与 60GB 4K MKV 原画直推 + 跟随电脑语言热切换。
  */
 class MainActivity : Activity(), StreamServer.Listener {
 
@@ -32,7 +33,7 @@ class MainActivity : Activity(), StreamServer.Listener {
     private lateinit var trustStore: TrustStore
     private lateinit var discovery: DiscoveryBroadcaster
     private lateinit var mediaController: DirectMediaController
-    private val videoDecoder = LowLatencyVideoDecoder()
+    private lateinit var videoDecoder: LowLatencyVideoDecoder
     private val audioPlayer = LowLatencyAudioPlayer()
     private var streamServer: StreamServer? = null
 
@@ -61,18 +62,15 @@ class MainActivity : Activity(), StreamServer.Listener {
     private lateinit var pinAllowBtn: Button
     private lateinit var pinRejectBtn: Button
 
-    @Volatile private var connectedClientName: String? = null
-    @Volatile private var pendingPinClientName: String? = null
-    @Volatile private var lastMediaState: String? = null
-    @Volatile private var lastMediaPct: Int = 0
-    @Volatile private var lastMediaErr: String? = null
-
     private class ActiveLiveSpec(
         val width: Int,
         val height: Int,
         val fps: Int,
+        val videoCodec: String,
+        val audioCodec: String,
         val sampleRate: Int,
         val channels: Int,
+        val vps: ByteArray?,
         val sps: ByteArray?,
         val pps: ByteArray?
     )
@@ -80,12 +78,45 @@ class MainActivity : Activity(), StreamServer.Listener {
     @Volatile private var surfaceReady = false
     @Volatile private var inMediaMode = false
     @Volatile private var inLiveMode = false
+    @Volatile private var privacyMasked = false
     @Volatile private var activeLiveSpec: ActiveLiveSpec? = null
+    @Volatile private var connectedClientName: String? = null
+    @Volatile private var pendingPinClientName: String? = null
+    @Volatile private var lastMediaState: String? = null
+    @Volatile private var lastMediaPct: Int = 0
+    @Volatile private var lastMediaErr: String? = null
+    private var decoderRecoveryAttempts: Int = 0
+    private var firstFrameGuardCount: Int = 0
     private var pendingApproveAction: (() -> Unit)? = null
     private var pendingRejectAction: (() -> Unit)? = null
 
     private val hideHudRunnable = Runnable {
         hudOverlay.visibility = View.GONE
+    }
+
+    /** 首帧出图守护：若 SurfaceView 异步创建或首帧竞态丢弃了预热 IDR，400ms 后自动补发 STREAM_READY（最多 3 次） */
+    private val firstFrameGuardRunnable = object : Runnable {
+        override fun run() {
+            if (isFinishing || isDestroyed || !inLiveMode || !surfaceReady) return
+            if (videoDecoder.hasRenderedFirstFrame) {
+                firstFrameGuardCount = 0
+                return
+            }
+            if (firstFrameGuardCount < 3) {
+                firstFrameGuardCount++
+                streamServer?.notifyStreamReady()
+                mainHandler.postDelayed(this, 400L)
+            }
+        }
+    }
+
+    private val standbyIpRefreshRunnable = object : Runnable {
+        override fun run() {
+            if (!isFinishing && !isDestroyed && !inLiveMode && !inMediaMode) {
+                refreshStandbyLabels()
+            }
+            mainHandler.postDelayed(this, 5000L)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -95,8 +126,25 @@ class MainActivity : Activity(), StreamServer.Listener {
 
         trustStore = TrustStore(this)
         discovery = DiscoveryBroadcaster(this)
+        videoDecoder = LowLatencyVideoDecoder {
+            // 硬件解码器运行期异常限流自愈：第 1 次重建硬解、第 2 次降级系统软解，超过上限停止避免无限风暴，且不打断 AudioTrack
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                val spec = activeLiveSpec
+                if (inLiveMode && spec != null && surfaceReady && decoderRecoveryAttempts < 2) {
+                    decoderRecoveryAttempts++
+                    val useSw = decoderRecoveryAttempts >= 2
+                    startLiveDecodersOnMainThread(
+                        spec,
+                        preferSoftware = useSw,
+                        restartAudio = false
+                    )
+                }
+            }
+        }
         mediaController = DirectMediaController(this) { state, pct, errMsg ->
             mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
                 lastMediaState = state
                 lastMediaPct = pct
                 lastMediaErr = errMsg
@@ -123,16 +171,28 @@ class MainActivity : Activity(), StreamServer.Listener {
 
         setContentView(buildTvUi())
         applyLanguage()
+        mainHandler.postDelayed(standbyIpRefreshRunnable, 5000L)
 
         discovery.start()
         streamServer = StreamServer(
+            context = this,
             trustStore = trustStore,
             deviceName = discovery.deviceDisplayName,
             appVersionName = discovery.appVersionName,
             appVersionCode = discovery.appVersionCode,
             ffmpegAudioAvailable = mediaController.ffmpegAudioAvailable,
+            videoDecoder = videoDecoder,
             listener = this
         ).also { it.start() }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // 严守“纯前台零后台驻留”原则：用户按 Home 键或切走输入源时通知电脑端并停止媒体拉流解码
+        if (inMediaMode || inLiveMode) {
+            streamServer?.notifyClientStopped()
+            stopActivePlaybackOnMainThread()
+        }
     }
 
     override fun onDestroy() {
@@ -146,6 +206,15 @@ class MainActivity : Activity(), StreamServer.Listener {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (pinOverlay.visibility == View.VISIBLE && keyCode == KeyEvent.KEYCODE_BACK) {
+            pendingRejectAction?.invoke()
+            return true
+        }
+        if (inLiveMode && keyCode == KeyEvent.KEYCODE_BACK) {
+            streamServer?.notifyClientStopped()
+            stopActivePlaybackOnMainThread()
+            return true
+        }
         if (inMediaMode) {
             when (keyCode) {
                 KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
@@ -172,7 +241,8 @@ class MainActivity : Activity(), StreamServer.Listener {
                     return true
                 }
                 KeyEvent.KEYCODE_BACK -> {
-                    onStreamStop()
+                    streamServer?.notifyClientStopped()
+                    stopActivePlaybackOnMainThread()
                     return true
                 }
             }
@@ -185,7 +255,6 @@ class MainActivity : Activity(), StreamServer.Listener {
             setBackgroundColor(Color.parseColor("#0B0E14"))
         }
 
-        // 1. 实时投屏全屏 SurfaceView（支持首次延迟创建及屏保恢复后自动重建硬解器并通知电脑补发 IDR）
         surfaceView = SurfaceView(this).apply {
             visibility = View.GONE
             holder.addCallback(object : SurfaceHolder.Callback {
@@ -193,7 +262,7 @@ class MainActivity : Activity(), StreamServer.Listener {
                     surfaceReady = true
                     val spec = activeLiveSpec
                     if (inLiveMode && spec != null) {
-                        startLiveDecoders(spec)
+                        startLiveDecodersOnMainThread(spec)
                     }
                 }
 
@@ -206,7 +275,6 @@ class MainActivity : Activity(), StreamServer.Listener {
         }
         root.addView(surfaceView, FrameLayout.LayoutParams(-1, -1))
 
-        // 2. Media3 4K 影片直推全屏 PlayerView
         playerView = PlayerView(this).apply {
             visibility = View.GONE
             useController = false
@@ -214,7 +282,6 @@ class MainActivity : Activity(), StreamServer.Listener {
         }
         root.addView(playerView, FrameLayout.LayoutParams(-1, -1))
 
-        // 2.5 影片缓冲与解码报错可视化浮层（彻底告别大文件缓冲或解码受阻时的纯黑屏干等）
         mediaStatusOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -240,12 +307,8 @@ class MainActivity : Activity(), StreamServer.Listener {
             addView(mediaStatusTitle)
             addView(mediaStatusDetail)
         }
-        root.addView(
-            mediaStatusOverlay,
-            FrameLayout.LayoutParams(dp(640), -2, Gravity.CENTER)
-        )
+        root.addView(mediaStatusOverlay, FrameLayout.LayoutParams(dp(640), -2, Gravity.CENTER))
 
-        // 3. 黑屏隐私遮罩幕布
         blackCurtain = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -268,7 +331,6 @@ class MainActivity : Activity(), StreamServer.Listener {
         }
         root.addView(blackCurtain, FrameLayout.LayoutParams(-1, -1))
 
-        // 4. 影片直推极简底部 HUD（遥控器唤出 4 秒自动隐退）
         hudOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -298,7 +360,6 @@ class MainActivity : Activity(), StreamServer.Listener {
             }
         )
 
-        // 5. 纯前台 10 英尺深色待机页（遥控器方向键友好焦点）
         standbyLayer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -359,7 +420,6 @@ class MainActivity : Activity(), StreamServer.Listener {
         }
         root.addView(standbyLayer, FrameLayout.LayoutParams(-1, -1))
 
-        // 6. 首次陌生电脑 4 位 PIN 信任确认弹窗
         pinOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -462,7 +522,7 @@ class MainActivity : Activity(), StreamServer.Listener {
     }
 
     private fun refreshStandbyLabels() {
-        val ip = DiscoveryBroadcaster.findBestLocalIpv4()
+        val ip = DiscoveryBroadcaster.findBestLocalIpv4() ?: TvI18n.noLanConnection()
         ipLine.text = "${discovery.deviceDisplayName}  ·  $ip  ·  v${discovery.appVersionName}"
         val client = connectedClientName
         statusLine.text = if (!client.isNullOrBlank()) {
@@ -479,6 +539,77 @@ class MainActivity : Activity(), StreamServer.Listener {
         hudOverlay.visibility = View.VISIBLE
         mainHandler.removeCallbacks(hideHudRunnable)
         mainHandler.postDelayed(hideHudRunnable, 4000L)
+    }
+
+    private fun startLiveDecodersOnMainThread(
+        spec: ActiveLiveSpec,
+        preferSoftware: Boolean = false,
+        restartAudio: Boolean = true
+    ) {
+        val surface = surfaceView.holder.surface
+        if (!surfaceReady || surface == null || !surface.isValid) return
+
+        val mime = if (spec.videoCodec == "hevc" || spec.videoCodec == "h265") {
+            MediaFormat.MIMETYPE_VIDEO_HEVC
+        } else {
+            MediaFormat.MIMETYPE_VIDEO_AVC
+        }
+        val isLpcm = spec.audioCodec == "lpcm"
+
+        runCatching { surfaceView.holder.setSizeFromLayout() }
+        runCatching {
+            videoDecoder.start(
+                surface = surface,
+                width = spec.width,
+                height = spec.height,
+                fps = spec.fps,
+                codecMime = mime,
+                vps = spec.vps,
+                sps = spec.sps,
+                pps = spec.pps,
+                preferSoftware = preferSoftware
+            )
+        }.onFailure {
+            android.util.Log.e("HeyoSyncTV", "启动视频解码器异常: ${it.message}", it)
+        }
+        if (restartAudio || !audioPlayer.isRunningFor(spec.sampleRate, spec.channels, isLpcm)) {
+            runCatching {
+                audioPlayer.start(
+                    sampleRate = spec.sampleRate,
+                    channels = spec.channels,
+                    isLpcm = isLpcm,
+                    videoPts = { videoDecoder.latestRenderedPtsUs }
+                )
+                // 严格还原当前 privacyMasked 状态，防止遮罩期间因弹窗/屏保重建 SurfaceView 冲掉静音态
+                audioPlayer.setPrivacyMuted(privacyMasked)
+            }.onFailure {
+                android.util.Log.w("HeyoSyncTV", "启动音频播放器受限（画面继续正常输出）: ${it.message}")
+            }
+        }
+        streamServer?.notifyStreamReady()
+        mainHandler.removeCallbacks(firstFrameGuardRunnable)
+        firstFrameGuardCount = 0
+        mainHandler.postDelayed(firstFrameGuardRunnable, 400L)
+    }
+
+    private fun stopActivePlaybackOnMainThread() {
+        mainHandler.removeCallbacks(firstFrameGuardRunnable)
+        decoderRecoveryAttempts = 0
+        firstFrameGuardCount = 0
+        activeLiveSpec = null
+        inMediaMode = false
+        inLiveMode = false
+        privacyMasked = false
+        videoDecoder.stop()
+        audioPlayer.stop()
+        mediaController.stop()
+        surfaceView.visibility = View.GONE
+        playerView.visibility = View.GONE
+        mediaStatusOverlay.visibility = View.GONE
+        blackCurtain.visibility = View.GONE
+        hudOverlay.visibility = View.GONE
+        standbyLayer.visibility = View.VISIBLE
+        refreshStandbyLabels()
     }
 
     // === StreamServer.Listener 回调 ===
@@ -510,6 +641,7 @@ class MainActivity : Activity(), StreamServer.Listener {
         onRemoteReject: () -> Unit
     ) {
         mainHandler.post {
+            if (isFinishing || isDestroyed) return@post
             pendingPinClientName = clientName
             pendingApproveAction = onRemoteApprove
             pendingRejectAction = onRemoteReject
@@ -525,7 +657,10 @@ class MainActivity : Activity(), StreamServer.Listener {
 
     override fun onPinDismiss() {
         mainHandler.post {
+            if (isFinishing || isDestroyed) return@post
             pendingPinClientName = null
+            pendingApproveAction = null
+            pendingRejectAction = null
             pinOverlay.visibility = View.GONE
             refreshStandbyLabels()
         }
@@ -534,53 +669,43 @@ class MainActivity : Activity(), StreamServer.Listener {
     override fun onClientConnected(clientName: String) {
         connectedClientName = clientName
         mainHandler.post {
+            if (isFinishing || isDestroyed) return@post
             statusLine.text = TvI18n.connectedStatus(clientName)
         }
     }
 
-    private fun startLiveDecoders(spec: ActiveLiveSpec) {
-        // 严禁调用 holder.setFixedSize 锁死 1080p UI 缓冲：保持 setSizeFromLayout 让 MediaCodec 直接将 2K/4K 缓冲送入电视 4K VPP 硬件视频层点对点输出！
-        runCatching {
-            surfaceView.holder.setSizeFromLayout()
+    override fun onClientDisconnected() {
+        connectedClientName = null
+        mainHandler.post {
+            if (isFinishing || isDestroyed) return@post
+            refreshStandbyLabels()
         }
-        runCatching {
-            videoDecoder.start(
-                surface = surfaceView.holder.surface,
-                width = spec.width,
-                height = spec.height,
-                fps = spec.fps,
-                sps = spec.sps,
-                pps = spec.pps
-            )
-        }.onFailure {
-            android.util.Log.e("HeyoSyncTV", "启动视频解码器异常: ${it.message}", it)
-        }
-        // 独立异常隔离：老电视音频独占失败绝不拖崩视频或闪退
-        runCatching {
-            audioPlayer.muted = false
-            audioPlayer.start(spec.sampleRate, spec.channels)
-        }.onFailure {
-            android.util.Log.w("HeyoSyncTV", "启动音频播放器受限（画面继续正常输出）: ${it.message}")
-        }
-        // 通知桌面端 Surface 与解码器已就绪，33ms 内立即补发全新 IDR
-        streamServer?.notifyStreamReady()
     }
 
     override fun onStreamStart(
         width: Int,
         height: Int,
         fps: Int,
+        videoCodec: String,
+        audioCodec: String,
         sampleRate: Int,
         channels: Int,
+        vps: ByteArray?,
         sps: ByteArray?,
         pps: ByteArray?
     ) {
-        val spec = ActiveLiveSpec(width, height, fps, sampleRate, channels, sps, pps)
-        activeLiveSpec = spec
+        val spec = ActiveLiveSpec(
+            width, height, fps, videoCodec, audioCodec, sampleRate, channels, vps, sps, pps
+        )
         mainHandler.post {
+            if (isFinishing || isDestroyed) return@post
             mediaController.stop()
+            decoderRecoveryAttempts = 0
+            firstFrameGuardCount = 0
+            activeLiveSpec = spec
             inMediaMode = false
             inLiveMode = true
+            privacyMasked = false
             playerView.visibility = View.GONE
             mediaStatusOverlay.visibility = View.GONE
             hudOverlay.visibility = View.GONE
@@ -589,43 +714,33 @@ class MainActivity : Activity(), StreamServer.Listener {
             surfaceView.visibility = View.VISIBLE
 
             if (surfaceReady) {
-                startLiveDecoders(spec)
+                startLiveDecodersOnMainThread(spec)
             }
         }
     }
 
     override fun onPrivacyMask(masked: Boolean) {
-        audioPlayer.muted = masked
         mainHandler.post {
+            if (isFinishing || isDestroyed || !inLiveMode) return@post
+            privacyMasked = masked
+            audioPlayer.setPrivacyMuted(masked)
             blackCurtain.visibility = if (masked) View.VISIBLE else View.GONE
         }
     }
 
     override fun onStreamStop() {
-        activeLiveSpec = null
-        connectedClientName = null
-        videoDecoder.stop()
-        audioPlayer.stop()
         mainHandler.post {
             if (isFinishing || isDestroyed) return@post
-            mediaController.stop()
-            inMediaMode = false
-            inLiveMode = false
-            surfaceView.visibility = View.GONE
-            playerView.visibility = View.GONE
-            mediaStatusOverlay.visibility = View.GONE
-            blackCurtain.visibility = View.GONE
-            hudOverlay.visibility = View.GONE
-            standbyLayer.visibility = View.VISIBLE
-            refreshStandbyLabels()
+            stopActivePlaybackOnMainThread()
         }
     }
 
-    override fun onMediaPush(url: String, subUrl: String?, title: String) {
-        activeLiveSpec = null
-        videoDecoder.stop()
-        audioPlayer.stop()
+    override fun onMediaPush(url: String, subUrl: String?, title: String, mediaSeq: Long) {
         mainHandler.post {
+            if (isFinishing || isDestroyed) return@post
+            activeLiveSpec = null
+            videoDecoder.stop()
+            audioPlayer.stop()
             inLiveMode = false
             inMediaMode = true
             surfaceView.visibility = View.GONE
@@ -633,24 +748,37 @@ class MainActivity : Activity(), StreamServer.Listener {
             standbyLayer.visibility = View.GONE
             playerView.visibility = View.VISIBLE
             hudTitle.text = title
-            mediaController.attachAndPlay(playerView, url, subUrl)
+            mediaController.attachAndPlay(playerView, url, subUrl, mediaSeq)
             showHudTemporarily()
         }
     }
 
     override fun onMediaCmd(action: String, value: String?) {
         mainHandler.post {
+            if (isFinishing || isDestroyed) return@post
             mediaController.handleCommand(action, value)
             if (inMediaMode) showHudTemporarily()
         }
     }
 
-    override fun onVideoFrame(data: ByteArray, ptsUs: Long, isKeyframe: Boolean, isConfig: Boolean) {
-        videoDecoder.feedFrame(data, ptsUs, isKeyframe, isConfig)
+    override fun onVideoFrame(
+        data: ByteArray,
+        length: Int,
+        ptsUs: Long,
+        isKeyframe: Boolean,
+        isConfig: Boolean,
+        isHevc: Boolean,
+        pooled: Boolean
+    ) {
+        videoDecoder.feedFrame(data, length, ptsUs, isKeyframe, isConfig, isHevc, pooled)
     }
 
-    override fun onAudioFrame(data: ByteArray, ptsUs: Long) {
-        audioPlayer.feedAacFrame(data, ptsUs)
+    override fun onAudioFrame(data: ByteArray, length: Int, ptsUs: Long, isLpcm: Boolean) {
+        if (isLpcm) {
+            audioPlayer.feedLpcmFrame(data, length, ptsUs)
+        } else {
+            audioPlayer.feedAacFrame(data, length, ptsUs)
+        }
     }
 
     override fun collectTelemetry(): JSONObject {

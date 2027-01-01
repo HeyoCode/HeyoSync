@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-dirs = "6"
+dirs.workspace = true
 heyosync-core = { path = "../heyosync-core" }
 if-addrs = "0.13"
 mdns-sd = "0.13"
@@ -13,6 +13,5 @@ quick-xml = "0.37"
 reqwest = { version = "0.12", default-features = false, features = ["charset"] }
 serde.workspace = true
 serde_json.workspace = true
-socket2 = { version = "0.5", features = ["all"] }
+socket2.workspace = true
 tokio.workspace = true
-tracing.workspace = true

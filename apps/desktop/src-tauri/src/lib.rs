@@ -7,7 +7,7 @@ mod updater;
 use diagnostics::DiagnosticReport;
 use firewall::FirewallStatus;
 use heyosync_adb::{AdbIdentity, AdbTarget, DeployResult};
-use heyosync_capture::{AudioEndpointInfo, CaptureSourceInfo};
+use heyosync_capture::CaptureSourceInfo;
 use heyosync_core::{
     append_log_line, classify_cast_failure, pick_available_tcp_port, prepare_service_ports,
     AppStateSnapshot, AudioRouteMode, CastMode, PortPrepareReport, QualityPreset,
@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use tokio::sync::Mutex;
 
-const EMBEDDED_TV_VERSION_CODE: u32 = 6;
+const EMBEDDED_TV_VERSION_CODE: u32 = 8;
 
 /// 本地影片直推后端（透明支持免装 DLNA 与 HeyoSync TV Media3 增强端）
 enum MediaTransport {
@@ -97,7 +97,8 @@ impl ActiveMediaSession {
             video_path: self.video_path.clone(),
             subtitle_path: self.subtitle_path.clone(),
             video_url: play_url,
-            subtitle_detected: self.handle.subtitle_url.is_some(),
+            subtitle_detected: self.mode == MediaTranscodeMode::Direct
+                && self.handle.subtitle_url.is_some(),
             size_bytes: self.handle.size_bytes,
             mime: if self.mode == MediaTranscodeMode::Direct {
                 self.handle.mime.to_string()
@@ -110,7 +111,10 @@ impl ActiveMediaSession {
                 MediaTransport::Dlna { .. } => None,
             },
             transcode_mode: self.mode,
-            encoder_label: self.encoder_label.clone(),
+            encoder_label: self
+                .server
+                .active_encoder_label()
+                .unwrap_or_else(|| self.encoder_label.clone()),
             ffmpeg_available: caps.available,
             duration_sec: self.probe.duration_sec,
             video_summary: parts.join(" · "),
@@ -191,6 +195,30 @@ pub struct AdbDeployReq {
     pub pair_code: Option<String>,
 }
 
+struct PendingPinGuard {
+    session: Option<PendingPinSession>,
+    watcher_abort: Option<tokio::task::AbortHandle>,
+}
+
+impl PendingPinGuard {
+    fn take_session(mut self) -> Option<PendingPinSession> {
+        if let Some(h) = self.watcher_abort.take() {
+            h.abort();
+        }
+        self.session.take()
+    }
+}
+
+impl Drop for PendingPinGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.watcher_abort.take() {
+            h.abort();
+        }
+    }
+}
+
+type ApprovedTvSlot = Arc<Mutex<Option<(Ipv4Addr, Arc<TvStreamClient>)>>>;
+
 struct BackendState {
     registry: Mutex<DeviceRegistry>,
     snapshot: Mutex<AppStateSnapshot>,
@@ -198,8 +226,8 @@ struct BackendState {
     dlna_client: DlnaClient,
     active_media: Mutex<Option<ActiveMediaSession>>,
     active_live: Mutex<Option<ActiveLiveSession>>,
-    pending_pin: Arc<Mutex<Option<PendingPinSession>>>,
-    pending_approved: Arc<Mutex<Option<(Ipv4Addr, Arc<TvStreamClient>)>>>,
+    pending_pin: Arc<Mutex<Option<PendingPinGuard>>>,
+    pending_approved: ApprovedTvSlot,
     last_failure: Mutex<Option<TroubleshootHint>>,
     app_lang: Mutex<String>,
     last_update_check: Mutex<Option<updater::UpdateCheckResult>>,
@@ -220,7 +248,6 @@ impl BackendState {
         let selected_device_id = devices.first().map(|d| d.id.clone());
         let target_ip = devices.first().map(|d| d.ip);
         let host_lan_ip = pick_lan_ip_for_target(target_ip, None).map(|ip| ip.to_string());
-        let fw = firewall::check_firewall_status();
 
         // 客户端持久指纹（与 ADB RSA 密钥同源，用于 HeyoSync TV 首次 4 位 PIN 信任白名单）
         let pubkey_fp = AdbIdentity::load_or_create_default()
@@ -229,9 +256,10 @@ impl BackendState {
         let client_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".to_string());
         let client_id = format!("pc-{}", &pubkey_fp[..pubkey_fp.len().min(16)]);
 
+        // 防火墙检查移至 setup 后台异步探测后回填，消除冷启动首屏同步阻塞且避免首屏误闪红条
         let snapshot = AppStateSnapshot {
             host_lan_ip,
-            firewall_allowed: fw.allowed,
+            firewall_allowed: true,
             devices,
             selected_device_id,
             ..AppStateSnapshot::default()
@@ -300,21 +328,30 @@ impl BackendState {
         snap.web_viewers = 0;
     }
 
-    /// 启动后台轻量轮询，感知用户在电视端直接用遥控器点「允许并永久信任」或「拒绝」
-    fn spawn_remote_pin_watcher(&self, app: AppHandle, target_ip: Ipv4Addr) {
+    /// 保存待验证会话并绑定唯一后台轮询协程（替换或取消时自动中止旧协程防并发竞争）
+    async fn install_pending_pin(
+        &self,
+        app: AppHandle,
+        target_ip: Ipv4Addr,
+        session: PendingPinSession,
+    ) {
         let pending_pin = self.pending_pin.clone();
         let pending_approved = self.pending_approved.clone();
-        tokio::spawn(async move {
+        let join = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(160)).await;
                 let mut guard = pending_pin.lock().await;
-                let Some(sess) = guard.as_mut() else {
+                let Some(entry) = guard.as_mut() else {
+                    break;
+                };
+                let Some(sess) = entry.session.as_mut() else {
                     break;
                 };
                 if sess.tv_ip != target_ip {
                     break;
                 }
                 if sess.is_expired() {
+                    entry.watcher_abort = None;
                     *guard = None;
                     let _ = app.emit(
                         "heyosync://pin-approved",
@@ -325,17 +362,21 @@ impl BackendState {
                 match sess.poll_remote_approval().await {
                     RemotePinPoll::Waiting => {}
                     RemotePinPoll::Approved(ack) => {
-                        if let Some(owned) = guard.take() {
-                            let client = Arc::new(owned.into_client(&ack));
-                            *pending_approved.lock().await = Some((target_ip, client));
-                            let _ = app.emit(
-                                "heyosync://pin-approved",
-                                serde_json::json!({ "approved": true }),
-                            );
+                        if let Some(mut owned) = guard.take() {
+                            owned.watcher_abort = None;
+                            if let Some(owned_sess) = owned.session.take() {
+                                let client = Arc::new(owned_sess.into_client(&ack));
+                                *pending_approved.lock().await = Some((target_ip, client));
+                                let _ = app.emit(
+                                    "heyosync://pin-approved",
+                                    serde_json::json!({ "approved": true }),
+                                );
+                            }
                         }
                         break;
                     }
                     RemotePinPoll::Denied => {
+                        entry.watcher_abort = None;
                         *guard = None;
                         let _ = app.emit(
                             "heyosync://pin-approved",
@@ -345,6 +386,10 @@ impl BackendState {
                     }
                 }
             }
+        });
+        *self.pending_pin.lock().await = Some(PendingPinGuard {
+            session: Some(session),
+            watcher_abort: Some(join.abort_handle()),
         });
     }
 
@@ -373,8 +418,12 @@ impl BackendState {
             if trimmed != "__REMOTE_APPROVED__" && !trimmed.is_empty() {
                 let existing = {
                     let mut guard = self.pending_pin.lock().await;
-                    if guard.as_ref().is_some_and(|s| s.tv_ip == dev.ip && !s.is_expired()) {
-                        guard.take()
+                    if guard.as_ref().is_some_and(|g| {
+                        g.session
+                            .as_ref()
+                            .is_some_and(|s| s.tv_ip == dev.ip && !s.is_expired())
+                    }) {
+                        guard.take().and_then(PendingPinGuard::take_session)
                     } else {
                         *guard = None;
                         None
@@ -384,8 +433,7 @@ impl BackendState {
                     match pending.submit_pin(trimmed).await {
                         Ok(client) => return Ok(Arc::new(client)),
                         Err((Some(kept), TvClientError::PinWrong(msg))) => {
-                            *self.pending_pin.lock().await = Some(kept);
-                            self.spawn_remote_pin_watcher(app.clone(), dev.ip);
+                            self.install_pending_pin(app.clone(), dev.ip, kept).await;
                             return Err(format!("PIN_WRONG:{msg}"));
                         }
                         Err((_, TvClientError::AuthDenied)) => {
@@ -396,7 +444,7 @@ impl BackendState {
                 }
             }
         } else {
-            // 新发起连接前，关闭可能残留的旧未完成配对连接
+            // 新发起连接前，关闭可能残留的旧未完成配对连接及轮询协程
             *self.pending_pin.lock().await = None;
         }
 
@@ -419,12 +467,14 @@ impl BackendState {
             match outcome {
                 Ok(TvConnectOutcome::Connected(c)) => Some(Ok(Arc::new(c))),
                 Ok(TvConnectOutcome::PinPending(pending)) => {
-                    if let Some(code) = pin.map(str::trim).filter(|s| !s.is_empty() && *s != "__REMOTE_APPROVED__") {
+                    if let Some(code) = pin
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != "__REMOTE_APPROVED__")
+                    {
                         match pending.submit_pin(code).await {
                             Ok(client) => Some(Ok(Arc::new(client))),
                             Err((Some(kept), TvClientError::PinWrong(msg))) => {
-                                *self.pending_pin.lock().await = Some(kept);
-                                self.spawn_remote_pin_watcher(app.clone(), dev.ip);
+                                self.install_pending_pin(app.clone(), dev.ip, kept).await;
                                 Some(Err(format!("PIN_WRONG:{msg}")))
                             }
                             Err((_, TvClientError::AuthDenied)) => {
@@ -434,12 +484,13 @@ impl BackendState {
                         }
                     } else {
                         // 关键：保留活跃 TCP 19840 连接不释放，让电视屏幕稳稳展示 4 位配对码！
-                        *self.pending_pin.lock().await = Some(pending);
-                        self.spawn_remote_pin_watcher(app.clone(), dev.ip);
+                        self.install_pending_pin(app.clone(), dev.ip, pending).await;
                         Some(Err("PIN_REQUIRED".to_string()))
                     }
                 }
-                Err(TvClientError::AuthDenied) => Some(Err("电视端拒绝了本次连接请求".to_string())),
+                Err(TvClientError::AuthDenied) => {
+                    Some(Err("电视端拒绝了本次连接请求".to_string()))
+                }
                 Err(_) => None,
             }
         };
@@ -579,32 +630,6 @@ async fn adb_deploy_tv(
 }
 
 #[tauri::command]
-async fn adb_launch_tv(state: State<'_, BackendState>, device_id: String) -> Result<(), String> {
-    let dev = state
-        .registry
-        .lock()
-        .await
-        .get_by_id(&device_id)
-        .cloned()
-        .ok_or_else(|| "未找到指定电视设备".to_string())?;
-    let target = if let Some(p) = dev.adb_legacy_port {
-        AdbTarget::Legacy { ip: dev.ip, port: p }
-    } else if let Some(p) = dev.adb_tls_conn {
-        AdbTarget::WirelessTls {
-            ip: dev.ip,
-            connect_port: p,
-            pair_port: None,
-            pair_code: None,
-        }
-    } else {
-        return Err("该电视未检测到已开放的 ADB 端口".to_string());
-    };
-    heyosync_adb::launch_tv_app(target)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 async fn get_state_snapshot(state: State<'_, BackendState>) -> Result<AppStateSnapshot, String> {
     Ok(state.snapshot.lock().await.clone())
 }
@@ -619,13 +644,6 @@ async fn list_capture_sources() -> Result<Vec<CaptureSourceInfo>, String> {
     tokio::task::spawn_blocking(heyosync_capture::list_capture_sources)
         .await
         .map_err(|e| format!("枚举桌面源失败: {e}"))
-}
-
-#[tauri::command]
-async fn list_audio_endpoints() -> Result<Vec<AudioEndpointInfo>, String> {
-    tokio::task::spawn_blocking(heyosync_capture::list_playback_endpoints)
-        .await
-        .map_err(|e| format!("枚举音频设备失败: {e}"))
 }
 
 #[tauri::command]
@@ -745,10 +763,15 @@ async fn set_preferences(
     quality: Option<QualityPreset>,
 ) -> Result<(), String> {
     let mut new_audio_strategy = None;
-    if let Some(mode) = audio_mode {
+    let cur_iso = {
+        let snap = state.snapshot.lock().await;
+        isolate_app_audio.unwrap_or(snap.isolate_app_audio)
+    };
+    if audio_mode.is_some() || isolate_app_audio.is_some() {
         let mut live_guard = state.active_live.lock().await;
         if let Some(live) = live_guard.as_mut() {
-            let (strategy, _hint) = live.switch_audio_mode(mode).await;
+            let target_mode = audio_mode.unwrap_or_else(|| live.current_audio_mode());
+            let (strategy, _hint) = live.update_audio_preferences(target_mode, cur_iso).await;
             new_audio_strategy = Some(strategy);
         }
     }
@@ -927,19 +950,32 @@ async fn rotate_web_token(
     app: AppHandle,
     state: State<'_, BackendState>,
 ) -> Result<LiveSessionDto, String> {
+    // 遵循统一锁序 (active_live -> snapshot) 原子更新 web_receiver_url，彻底消除并发切语言/刷短码导致的 URL 分叉
     let dto = {
         let mut guard = state.active_live.lock().await;
         let live = guard
             .as_mut()
             .ok_or_else(|| "当前没有活跃的网页极速端会话".to_string())?;
-        live.rotate_web_token().await
-    };
-    {
+        let next_dto = live.rotate_web_token().await;
         let mut snap = state.snapshot.lock().await;
-        snap.web_receiver_url = Some(dto.web_url.clone());
-    }
+        snap.web_receiver_url = Some(next_dto.web_url.clone());
+        next_dto
+    };
     state.emit_snapshot(&app).await;
     Ok(dto)
+}
+
+/// 统一钳制兼容转码 Seek / 切音轨起播秒数（至少距片尾留出 3 秒余量防 FFmpeg 立即 EOF 报 503）
+fn clamp_transcode_seek_sec(target_sec: u64, duration_sec: u64) -> u64 {
+    if duration_sec == 0 {
+        return target_sec;
+    }
+    let max_seek = if duration_sec > 3 {
+        duration_sec - 3
+    } else {
+        duration_sec.saturating_sub(1)
+    };
+    target_sec.min(max_seek)
 }
 
 #[tauri::command]
@@ -950,6 +986,7 @@ async fn get_ffmpeg_capabilities() -> Result<FfmpegCapabilities, String> {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn push_local_media(
     app: AppHandle,
     state: State<'_, BackendState>,
@@ -977,6 +1014,7 @@ async fn push_local_media(
             video_encoder: String::new(),
             is_hardware: false,
             cuda_full_pipeline: false,
+            hdr_tonemap_filter: false,
         });
     if mode != MediaTranscodeMode::Direct && !caps.available {
         return Err("本机未检测到 ffmpeg，无法开启兼容转码（请安装 ffmpeg 或使用原画直推）".to_string());
@@ -1015,7 +1053,7 @@ async fn push_local_media(
 
     let probe = probe_media_file(Path::new(&video_path), handle.size_bytes).await;
     server
-        .set_video_dims(&handle.video_token, probe.width.zip(probe.height))
+        .set_video_probe_meta(&handle.video_token, &probe)
         .await;
     let base_offset = start_sec.unwrap_or(0);
     let chosen_audio = audio_index.unwrap_or(0);
@@ -1032,13 +1070,15 @@ async fn push_local_media(
             server.transcode_url(&handle.video_token, mode, base_offset, chosen_audio, stream_rev),
             "video/mp2t",
             0,
-            "视频原画直通 + AAC 音频".to_string(),
+            "视频原画直通 + 320k AAC 音频".to_string(),
         ),
         MediaTranscodeMode::Compat1080p => (
             server.transcode_url(&handle.video_token, mode, base_offset, chosen_audio, stream_rev),
             "video/mp2t",
             0,
-            if caps.cuda_full_pipeline && probe.width.is_some() {
+            if probe.is_hdr_pq_hlg && caps.hdr_tonemap_filter && caps.is_hardware {
+                format!("1080p HDR 色调映射硬编 ({})", caps.video_encoder)
+            } else if caps.cuda_full_pipeline && probe.width.is_some() {
                 "1080p 全 GPU 转码 (CUDA+NVENC)".to_string()
             } else if caps.is_hardware {
                 format!("1080p 硬件转码 ({})", caps.video_encoder)
@@ -1190,16 +1230,33 @@ async fn control_media(
     {
         if req.action == "seek" {
             let sec = req.value.ok_or_else(|| "缺少跳转秒数".to_string())?;
-            session.base_offset_sec = sec;
+            session.base_offset_sec = clamp_transcode_seek_sec(sec, session.probe.duration_sec);
         } else if req.action == "audio_track" {
             let idx = req.value.unwrap_or(0) as usize;
-            // 保留当前播放位置重开新音轨流
-            if let MediaTransport::HeyoSyncTv { ref client } = session.transport {
-                if let Some(tel) = client.latest_telemetry().await {
-                    let pos_sec = tel.get("position_ms").and_then(|v| v.as_u64()).unwrap_or(0) / 1000;
-                    session.base_offset_sec = session.base_offset_sec.saturating_add(pos_sec);
+            // 无论 HeyoSync TV 还是免装 DLNA，切音轨前均读取当前真实进度秒数无缝续播并做片尾安全钳制
+            let mut next_offset = session.base_offset_sec;
+            match &session.transport {
+                MediaTransport::HeyoSyncTv { client } => {
+                    if let Some(tel) = client.latest_telemetry().await {
+                        let pos_sec =
+                            tel.get("position_ms").and_then(|v| v.as_u64()).unwrap_or(0) / 1000;
+                        next_offset = next_offset.saturating_add(pos_sec);
+                    }
+                }
+                MediaTransport::Dlna {
+                    av_transport_url, ..
+                } => {
+                    if let Ok(info) = state
+                        .dlna_client
+                        .get_position_info(av_transport_url, None)
+                        .await
+                    {
+                        next_offset = next_offset.saturating_add(info.rel_time_sec);
+                    }
                 }
             }
+            session.base_offset_sec =
+                clamp_transcode_seek_sec(next_offset, session.probe.duration_sec);
             session.audio_index = idx;
         }
         session.stream_rev = session.stream_rev.saturating_add(1);
@@ -1486,11 +1543,6 @@ async fn run_cast_diagnostics(state: State<'_, BackendState>) -> Result<Diagnost
 }
 
 #[tauri::command]
-async fn classify_error(raw_error: String) -> Result<TroubleshootHint, String> {
-    Ok(classify_cast_failure(&raw_error))
-}
-
-#[tauri::command]
 async fn export_diagnostic_bundle(state: State<'_, BackendState>) -> Result<String, String> {
     let report = run_cast_diagnostics(state).await?;
     diagnostics::export_diagnostic_report(&report)
@@ -1591,20 +1643,18 @@ async fn set_app_language(
     *state.app_lang.lock().await = normalized.clone();
     tray::update_tray_language(&app, &normalized);
 
-    // 若当前正连接 HeyoSync TV（无论是实时投屏还是本地影片直推），立刻实时热切换电视端语言，并同步刷新网页码 QR！
-    let mut updated_web_url: Option<String> = None;
+    // 若当前正连接 HeyoSync TV（无论是实时投屏还是本地影片直推），立刻实时热切换电视端语言，并在统一锁序下原子同步网页码 QR！
+    let mut need_emit_snap = false;
     {
         let mut live_guard = state.active_live.lock().await;
         if let Some(live) = live_guard.as_mut() {
             live.set_language(&normalized).await;
-            updated_web_url = Some(live.dto.web_url.clone());
+            let mut snap = state.snapshot.lock().await;
+            snap.web_receiver_url = Some(live.dto.web_url.clone());
+            need_emit_snap = true;
         }
     }
-    if let Some(url) = updated_web_url {
-        {
-            let mut snap = state.snapshot.lock().await;
-            snap.web_receiver_url = Some(url);
-        }
+    if need_emit_snap {
         state.emit_snapshot(&app).await;
     }
     {
@@ -1619,6 +1669,15 @@ async fn set_app_language(
     Ok(normalized)
 }
 
+/// 托盘退出统一优雅收尾：通知电视停播、回收 FFmpeg 转码进程并恢复电脑扬声器后再退出进程
+pub(crate) async fn graceful_quit(app: AppHandle) {
+    tray::ALLOW_APP_EXIT.store(true, Ordering::SeqCst);
+    let state = app.state::<BackendState>();
+    let _ = tokio::time::timeout(Duration::from_millis(1500), state.stop_all_sessions()).await;
+    let _ = heyosync_capture::force_recover_system_audio();
+    app.exit(0);
+}
+
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -1630,7 +1689,6 @@ pub fn run() {
             get_state_snapshot,
             list_lan_nics,
             list_capture_sources,
-            list_audio_endpoints,
             set_preferred_lan_ip,
             scan_devices,
             add_manual_ip,
@@ -1651,10 +1709,8 @@ pub fn run() {
             recover_system_audio,
             get_embedded_apk_info,
             adb_deploy_tv,
-            adb_launch_tv,
             prepare_ports,
             run_cast_diagnostics,
-            classify_error,
             export_diagnostic_bundle,
             get_app_meta,
             set_update_mirror,
@@ -1671,12 +1727,34 @@ pub fn run() {
                 tray::attach_destroy_on_close(&main_win);
             }
 
+            // 后台异步检测 Windows 防火墙状态并更新快照，不阻塞主窗口瞬时冷启动
+            let fw_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Ok(fw) = tokio::task::spawn_blocking(firewall::check_firewall_status).await {
+                    let state = fw_app.state::<BackendState>();
+                    {
+                        let mut snap = state.snapshot.lock().await;
+                        snap.firewall_allowed = fw.allowed;
+                    }
+                    state.emit_snapshot(&fw_app).await;
+                }
+            });
+
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(1));
                 loop {
                     interval.tick().await;
                     let state = handle.state::<BackendState>();
+
+                    // 待机无投屏会话时快速跳过，保持常驻 0 CPU 唤醒开销
+                    let is_idle = {
+                        let snap = state.snapshot.lock().await;
+                        snap.cast_mode == CastMode::Idle
+                    };
+                    if is_idle {
+                        continue;
+                    }
 
                     // 后台常驻响应电视遥控器在兼容转码模式下发来的左右键快进/后退请求（即使桌面窗口已销毁进托盘同样生效！）
                     {
@@ -1693,13 +1771,11 @@ pub fn run() {
                                             .unwrap_or(0)
                                             / 1000;
                                         let cur_total = session.base_offset_sec.saturating_add(cur_rel) as i64;
-                                        let max_dur = if session.probe.duration_sec > 0 {
-                                            session.probe.duration_sec as i64
-                                        } else {
-                                            i64::MAX
-                                        };
-                                        session.base_offset_sec =
-                                            (cur_total + delta).clamp(0, max_dur) as u64;
+                                        let target_sec = (cur_total + delta).max(0) as u64;
+                                        session.base_offset_sec = clamp_transcode_seek_sec(
+                                            target_sec,
+                                            session.probe.duration_sec,
+                                        );
                                         session.stream_rev = session.stream_rev.saturating_add(1);
                                         let next_url = session.server.transcode_url(
                                             &session.handle.video_token,
@@ -1715,6 +1791,66 @@ pub fn run() {
                                 }
                             }
                         }
+                    }
+
+                    // 优先识别电视端按遥控器返回键主动发回的 CLIENT_STOP（优雅自动收尾恢复本机声音，不记为故障）
+                    let tv_remote_stopped = {
+                        let live_stopped = state
+                            .active_live
+                            .lock()
+                            .await
+                            .as_ref()
+                            .is_some_and(ActiveLiveSession::take_tv_remote_stopped);
+                        let media_stopped = state.active_media.lock().await.as_ref().is_some_and(|s| {
+                            matches!(&s.transport, MediaTransport::HeyoSyncTv { client } if client.take_remote_stopped())
+                        });
+                        live_stopped || media_stopped
+                    };
+                    if tv_remote_stopped {
+                        append_log_line(
+                            "INFO",
+                            "tv-client",
+                            "电视端已主动退出投屏，桌面端自动停止推流并恢复本机音频",
+                        );
+                        state.stop_all_sessions().await;
+                        if handle.get_webview_window(tray::MAIN_WINDOW_LABEL).is_some() {
+                            let _ = handle.emit("heyosync://tv-session-ended", "remote_stopped");
+                        }
+                        state.emit_snapshot(&handle).await;
+                        continue;
+                    }
+
+                    // 检测直连的 HeyoSync TV 是否意外掉线/关机/退出 App：若断连则立即停止空转并恢复电脑声音！
+                    let tv_dropped = {
+                        let live_dropped = state
+                            .active_live
+                            .lock()
+                            .await
+                            .as_ref()
+                            .is_some_and(ActiveLiveSession::is_tv_disconnected);
+                        let media_dropped = state.active_media.lock().await.as_ref().is_some_and(|s| {
+                            matches!(&s.transport, MediaTransport::HeyoSyncTv { client } if client.is_closed())
+                        });
+                        live_dropped || media_dropped
+                    };
+                    if tv_dropped {
+                        append_log_line(
+                            "WARN",
+                            "tv-client",
+                            "检测到 HeyoSync TV 断开连接，自动停止当前会话并恢复电脑音频",
+                        );
+                        state.stop_all_sessions().await;
+                        state
+                            .record_failure(
+                                "tv-disconnected",
+                                "与 HeyoSync TV 的连接已断开，已自动停止投屏并恢复本机声音",
+                            )
+                            .await;
+                        if handle.get_webview_window(tray::MAIN_WINDOW_LABEL).is_some() {
+                            let _ = handle.emit("heyosync://tv-session-ended", "disconnected");
+                        }
+                        state.emit_snapshot(&handle).await;
+                        continue;
                     }
 
                     let metrics = {

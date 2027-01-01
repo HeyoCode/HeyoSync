@@ -59,6 +59,7 @@ export function App() {
   const [sources, setSources] = useState<CaptureSourceInfo[]>([]);
   const [loadingSources, setLoadingSources] = useState(false);
   const [liveSession, setLiveSession] = useState<LiveSessionDto | null>(null);
+  const lastSyncedWebUrlRef = useRef<string | null>(null);
   const [startingLive, setStartingLive] = useState(false);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
 
@@ -73,6 +74,8 @@ export function App() {
   // 网卡与轻提示
   const [nics, setNics] = useState<LocalInterface[]>([]);
   const [nicOpen, setNicOpen] = useState(false);
+  const nicPopoverRef = useRef<HTMLDivElement>(null);
+  const nicBtnRef = useRef<HTMLButtonElement>(null);
   const [toast, setToast] = useState<{
     msg: string;
     err: boolean;
@@ -138,17 +141,30 @@ export function App() {
   const closeTour = useCallback(() => setTourOpen(false), []);
   const closeAbout = useCallback(() => setAboutOpen(false), []);
 
-  // 切换语言时若存在活跃实时投屏，同步刷新后端已带新 ?lang= 参数的 webUrl 与 qrSvg
+  // 仅依赖原始字符串 snapshot.webReceiverUrl + lastSyncedWebUrlRef 去重，
+  // 数学保证同一 URL 最多触发 1 次同步，彻底根除对象引用循环导致的无限 IPC 请求死循环！
   useEffect(() => {
-    if (!isTauriRuntime() || !liveSession) return;
+    const targetUrl = snapshot.webReceiverUrl;
+    if (!isTauriRuntime() || !targetUrl) {
+      lastSyncedWebUrlRef.current = null;
+      return;
+    }
+    if (lastSyncedWebUrlRef.current === targetUrl) return;
+    lastSyncedWebUrlRef.current = targetUrl;
+    let cancelled = false;
     api
       .getActiveLive()
       .then((live) => {
-        if (live) setLiveSession(live);
+        if (!cancelled && live) {
+          lastSyncedWebUrlRef.current = live.webUrl;
+          setLiveSession(live);
+        }
       })
       .catch(() => {});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lang]);
+    return () => {
+      cancelled = true;
+    };
+  }, [snapshot.webReceiverUrl]);
 
   // 软件启动后延迟 2 秒自动检查更新（仅挂载执行一次，避免切换语言重复请求 GitHub API）
   useEffect(() => {
@@ -204,9 +220,10 @@ export function App() {
           void action('__REMOTE_APPROVED__');
         } else {
           setPinPrompt(null);
+          setPinInput('');
           setPinError(null);
           setPinVerifying(false);
-          showToast(payload.message || '电视端未同意配对', true);
+          showToast(payload.message || bi('电视端未同意配对', 'TV declined pairing request'), true);
         }
       })
       .then((fn) => {
@@ -219,10 +236,11 @@ export function App() {
       disposed = true;
       if (unlisten) unlisten();
     };
-  }, [pinPrompt, showToast]);
+  }, [pinPrompt, showToast, bi]);
 
   const handleCancelPin = useCallback(() => {
     setPinPrompt(null);
+    setPinInput('');
     setPinError(null);
     setPinVerifying(false);
     if (isTauriRuntime()) {
@@ -236,7 +254,6 @@ export function App() {
     const code = pinInput;
     setPinVerifying(true);
     setPinError(null);
-    setPinPrompt(null);
     try {
       await action(code);
     } finally {
@@ -268,27 +285,31 @@ export function App() {
       const list = await api.listCaptureSources();
       setSources(list);
     } catch (err) {
-      showToast(`枚举窗口失败：${String(err)}`, true);
+      showToast(bi(`枚举窗口失败：${String(err)}`, `Failed to list capture sources: ${String(err)}`), true);
     } finally {
       setLoadingSources(false);
     }
-  }, [showToast]);
+  }, [showToast, bi]);
 
   const handleScan = useCallback(async () => {
     if (!isTauriRuntime()) {
-      showToast('浏览器预览模式未连接本地引擎');
+      showToast(bi('浏览器预览模式未连接本地引擎', 'Preview mode is not connected to native engine'));
       return;
     }
     setScanning(true);
     try {
       const list = await api.scanDevices();
-      showToast(list.length > 0 ? `发现 ${list.length} 台局域网设备` : '未发现设备，可手动添加电视 IP');
+      showToast(
+        list.length > 0
+          ? bi(`发现 ${list.length} 台局域网设备`, `Found ${list.length} LAN TV device(s)`)
+          : bi('未发现设备，可手动添加电视 IP', 'No TV found; try adding TV IP manually'),
+      );
     } catch (err) {
-      showToast(`扫描失败：${String(err)}`, true);
+      showToast(bi(`扫描失败：${String(err)}`, `Scan failed: ${String(err)}`), true);
     } finally {
       setScanning(false);
     }
-  }, [showToast]);
+  }, [showToast, bi]);
 
   // 启动时瞬时水合 Rust 后端状态快照（托盘销毁重开后自动回到活跃影片或实时舞台）
   useEffect(() => {
@@ -296,6 +317,7 @@ export function App() {
     let disposed = false;
     let unlistenPatch: (() => void) | null = null;
     let unlistenPreview: (() => void) | null = null;
+    let unlistenTvEnded: (() => void) | null = null;
 
     (async () => {
       try {
@@ -311,28 +333,71 @@ export function App() {
           if (snap.castMode === 'media-direct') setView('cinema');
         }
         if (live) {
+          lastSyncedWebUrlRef.current = live.webUrl;
           setLiveSession(live);
           if (snap.castMode === 'screen-live') setView('live');
           else if (snap.castMode === 'web-receiver') setView('web');
         }
 
-        unlistenPatch = await api.onStatePatch((next) => {
+        const fnPatch = await api.onStatePatch((next) => {
           if (disposed) return;
           setSnapshot(next);
           if (next.castMode === 'idle') {
+            lastSyncedWebUrlRef.current = null;
             setActiveMedia(null);
             setLiveSession(null);
             setPreviewUrl(null);
+            // 电视断连或主动退出后自动退回首页舞台，防止停留在 live 空白舞台锁死
+            setView((cur) => (cur === 'live' ? 'home' : cur));
           } else if (next.audioRouteDetail) {
+            const nextDetail = next.audioRouteDetail;
             setLiveSession((cur) =>
-              cur ? { ...cur, audioStrategy: next.audioRouteDetail ?? cur.audioStrategy } : cur,
+              cur && cur.audioStrategy !== nextDetail
+                ? { ...cur, audioStrategy: nextDetail }
+                : cur,
             );
           }
         });
+        if (disposed) {
+          fnPatch();
+          return;
+        }
+        unlistenPatch = fnPatch;
 
-        unlistenPreview = await api.onLivePreview((dataUrl) => {
+        const fnPreview = await api.onLivePreview((dataUrl) => {
           if (!disposed) setPreviewUrl(dataUrl);
         });
+        if (disposed) {
+          fnPreview();
+          return;
+        }
+        unlistenPreview = fnPreview;
+
+        const fnTvEnded = await api.onTvSessionEnded((reason) => {
+          if (disposed) return;
+          if (reason === 'remote_stopped') {
+            showToastRef.current(
+              biRef.current(
+                '电视端已主动退出投屏，已自动停止推流并恢复本机声音',
+                'TV exited casting — streaming stopped & PC audio restored',
+              ),
+              false,
+            );
+          } else {
+            showToastRef.current(
+              biRef.current(
+                '与 HeyoSync TV 连接已断开，已自动停止投屏并恢复本机声音',
+                'Disconnected from HeyoSync TV — streaming stopped & PC audio restored',
+              ),
+              true,
+            );
+          }
+        });
+        if (disposed) {
+          fnTvEnded();
+          return;
+        }
+        unlistenTvEnded = fnTvEnded;
 
         if (snap.devices.length === 0) {
           setScanning(true);
@@ -343,7 +408,7 @@ export function App() {
           }
         }
       } catch (err) {
-        if (!disposed) showToast(`初始化状态失败：${String(err)}`, true);
+        if (!disposed) showToast(bi(`初始化状态失败：${String(err)}`, `Initialization failed: ${String(err)}`), true);
       }
     })();
 
@@ -351,6 +416,7 @@ export function App() {
       disposed = true;
       if (unlistenPatch) unlistenPatch();
       if (unlistenPreview) unlistenPreview();
+      if (unlistenTvEnded) unlistenTvEnded();
     };
   }, [showToast]);
 
@@ -371,7 +437,7 @@ export function App() {
       audioIndex = 0,
     ) => {
       if (!selectedDevice) {
-        showToast('请先在顶部选择一台局域网电视', true);
+        showToast(bi('请先在顶部选择一台局域网电视', 'Please select a LAN TV from the top pill first'), true);
         return;
       }
       setPushing(true);
@@ -385,11 +451,17 @@ export function App() {
           startSec,
           audioIndex,
         );
+        setPinPrompt(null);
+        setPinInput('');
+        setPinError(null);
         setActiveMedia(dto);
         setLiveSession(null);
         setView('cinema');
         showToast(
-          `已开始推送（${dto.encoderLabel}）：${dto.title}`,
+          bi(
+            `已开始推送（${dto.encoderLabel}）：${dto.title}`,
+            `Streaming (${dto.encoderLabel}): ${dto.title}`,
+          ),
         );
       } catch (err) {
         const msg = String(err);
@@ -404,28 +476,38 @@ export function App() {
         } else if (msg.includes('PIN_WRONG:')) {
           const detail = msg.split('PIN_WRONG:').slice(1).join('PIN_WRONG:').trim();
           setPinInput('');
-          setPinError(detail || '配对码错误，请核对电视屏幕上的 4 位数字');
+          setPinError(detail || bi('配对码错误，请核对电视屏幕上的 4 位数字', 'Incorrect PIN; check the 4-digit code on TV'));
           setPinPrompt({
             retry: async (code) => {
               await handlePushFile(videoPath, subtitlePath, code, transcodeMode, startSec, audioIndex);
             },
           });
         } else {
+          setPinPrompt(null);
           showToast(msg, true);
         }
       } finally {
         setPushing(false);
       }
     },
-    [selectedDevice, showToast],
+    [selectedDevice, showToast, bi],
   );
 
-  // 监听 Tauri 原生窗口文件拖拽
+  const pushFileRef = useRef(handlePushFile);
+  pushFileRef.current = handlePushFile;
+  const showToastRef = useRef(showToast);
+  showToastRef.current = showToast;
+  const biRef = useRef(bi);
+  biRef.current = bi;
+
+  // 监听 Tauri 原生窗口文件拖拽（仅挂载绑定一次，带 disposed 防竞态泄漏）
   useEffect(() => {
     if (!isTauriRuntime()) return;
+    let disposed = false;
     let unlistenDrop: (() => void) | null = null;
     getCurrentWebview()
       .onDragDropEvent((event) => {
+        if (disposed) return;
         const t = event.payload.type;
         if (t === 'enter' || t === 'over') {
           setDragHover(true);
@@ -436,21 +518,53 @@ export function App() {
           const video = event.payload.paths.find((p) => VIDEO_EXT_RE.test(p));
           if (video) {
             setView('cinema');
-            void handlePushFile(video);
+            void pushFileRef.current(video);
           } else if (event.payload.paths.length > 0) {
-            showToast('仅支持拖入视频文件（MP4 / MKV / MOV / TS 等）', true);
+            showToastRef.current(
+              biRef.current(
+                '仅支持拖入视频文件（MP4 / MKV / MOV / TS 等）',
+                'Only video files are supported (MP4 / MKV / MOV / TS, etc.)',
+              ),
+              true,
+            );
           }
         }
       })
       .then((fn) => {
-        unlistenDrop = fn;
+        if (disposed) fn();
+        else unlistenDrop = fn;
       })
       .catch(() => {});
 
     return () => {
+      disposed = true;
       if (unlistenDrop) unlistenDrop();
     };
-  }, [handlePushFile, showToast]);
+  }, []);
+
+  // 网卡选择器支持点击外部与按 Escape 自动收起
+  useEffect(() => {
+    if (!nicOpen) return;
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        !nicPopoverRef.current?.contains(target) &&
+        !nicBtnRef.current?.contains(target)
+      ) {
+        setNicOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setNicOpen(false);
+    };
+    document.addEventListener('pointerdown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [nicOpen]);
 
   const handleStartLive = async (
     sourceId: string,
@@ -459,7 +573,10 @@ export function App() {
     pin?: string | null,
   ) => {
     if (!isTauriRuntime()) {
-      showToast('请在桌面端应用内启动实时捕获与硬件编码', true);
+      showToast(
+        bi('请在桌面端应用内启动实时捕获与硬件编码', 'Start live capture & encoding inside the desktop app'),
+        true,
+      );
       return;
     }
     setStartingLive(true);
@@ -472,11 +589,21 @@ export function App() {
         pseudoContentLength: true,
         pin: pin ?? null,
       });
+      setPinPrompt(null);
+      setPinInput('');
+      setPinError(null);
+      lastSyncedWebUrlRef.current = dto.webUrl;
       setLiveSession(dto);
       setActiveMedia(null);
       setView(gotoView);
       showToast(
-        `${dto.tvConnectedName ? `已直连 ${dto.tvConnectedName}` : dto.isHardware ? '硬件编码已就绪' : '编码已就绪'} · ${dto.audioStrategy}`,
+        `${
+          dto.tvConnectedName
+            ? bi(`已直连 ${dto.tvConnectedName}`, `Connected to ${dto.tvConnectedName}`)
+            : dto.isHardware
+              ? bi('硬件编码已就绪', 'Hardware encoder ready')
+              : bi('编码已就绪', 'Encoder ready')
+        } · ${dto.audioStrategy}`,
       );
     } catch (err) {
       const msg = String(err);
@@ -491,13 +618,14 @@ export function App() {
       } else if (msg.includes('PIN_WRONG:')) {
         const detail = msg.split('PIN_WRONG:').slice(1).join('PIN_WRONG:').trim();
         setPinInput('');
-        setPinError(detail || '配对码错误，请核对电视屏幕上的 4 位数字');
+        setPinError(detail || bi('配对码错误，请核对电视屏幕上的 4 位数字', 'Incorrect PIN; check the 4-digit code on TV'));
         setPinPrompt({
           retry: async (code) => {
             await handleStartLive(sourceId, transport, gotoView, code);
           },
         });
       } else {
+        setPinPrompt(null);
         showToast(msg, true);
       }
     } finally {
@@ -508,7 +636,11 @@ export function App() {
   const handleToggleMask = async () => {
     try {
       const next = await api.togglePrivacyMask(!snapshot.privacyMasked);
-      showToast(next ? '已开启电视黑屏遮罩并静音' : '已恢复实时画面');
+      showToast(
+        next
+          ? bi('已开启电视黑屏遮罩并静音', 'TV privacy mask & mute enabled')
+          : bi('已恢复实时画面', 'Live screen resumed'),
+      );
     } catch (err) {
       showToast(String(err), true);
     }
@@ -527,8 +659,11 @@ export function App() {
   const handleRotateWebToken = async () => {
     try {
       const updated = await api.rotateWebToken();
+      lastSyncedWebUrlRef.current = updated.webUrl;
       setLiveSession(updated);
-      showToast('已生成全新一次性观看短码，旧链接立即失效');
+      showToast(
+        bi('已生成全新一次性观看短码，旧链接立即失效', 'Generated a new one-time Web Cast token; old URL revoked'),
+      );
     } catch (err) {
       showToast(String(err), true);
     }
@@ -545,7 +680,7 @@ export function App() {
   const handleAddManualIp = async (ip: string): Promise<boolean> => {
     try {
       const dev = await api.addManualIp(ip);
-      showToast(`已添加 ${dev.name} (${dev.ip})`);
+      showToast(bi(`已添加 ${dev.name} (${dev.ip})`, `Added ${dev.name} (${dev.ip})`));
       return true;
     } catch (err) {
       showToast(String(err), true);
@@ -556,11 +691,14 @@ export function App() {
   const handleStopSession = async () => {
     try {
       await api.stopSession();
+      lastSyncedWebUrlRef.current = null;
       setActiveMedia(null);
       setLiveSession(null);
       setPreviewUrl(null);
       setView('home');
-      showToast('已停止投屏，本地链接已吊销并还原系统声音');
+      showToast(
+        bi('已停止投屏，本地链接已吊销并还原系统声音', 'Casting stopped; local token revoked & PC audio restored'),
+      );
     } catch (err) {
       showToast(String(err), true);
     }
@@ -614,7 +752,11 @@ export function App() {
     setNicOpen(false);
     try {
       const chosen = await api.setPreferredLanIp(ip);
-      showToast(chosen ? `已切换局域网网卡：${chosen}` : '已恢复自动优选物理网卡');
+      showToast(
+        chosen
+          ? bi(`已切换局域网网卡：${chosen}`, `Switched LAN adapter: ${chosen}`)
+          : bi('已恢复自动优选物理网卡', 'Restored automatic physical NIC selection'),
+      );
     } catch (err) {
       showToast(String(err), true);
     }
@@ -840,8 +982,9 @@ export function App() {
           {/* 极简底部单行状态条 */}
           <footer className="status-footer">
             <button
+              ref={nicBtnRef}
               type="button"
-              className="footer-pill num"
+              className="footer-pill footer-pill-main num"
               onClick={() => void handleToggleNicMenu()}
               data-tip={bi(
                 '点击切换本机物理局域网网卡（已自动过滤 WSL / VPN 虚拟网卡）',
@@ -849,7 +992,7 @@ export function App() {
               )}
             >
               <span className={`pulse-dot${snapshot.hostLanIp ? '' : ' warn'}`} />
-              <span>
+              <span className="footer-pill-text">
                 {snapshot.hostLanIp
                   ? `${bi('本机', 'Host')} ${snapshot.hostLanIp}`
                   : bi('未检测到物理局域网网卡', 'No physical LAN NIC')}
@@ -918,7 +1061,12 @@ export function App() {
             </div>
 
             {nicOpen && (
-              <div className="nic-popover" role="dialog" aria-label={bi('切换物理局域网网卡', 'Select LAN NIC')}>
+              <div
+                ref={nicPopoverRef}
+                className="nic-popover"
+                role="dialog"
+                aria-label={bi('切换物理局域网网卡', 'Select LAN NIC')}
+              >
                 <div className="tv-pop-head">
                   <span>{bi('选择本机局域网网卡', 'Select Host LAN Adapter')}</span>
                   <button

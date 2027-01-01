@@ -107,6 +107,15 @@ impl AdbMessage {
             data,
         })
     }
+
+    pub async fn read_from_timeout<R: AsyncRead + Unpin>(
+        r: &mut R,
+        dur: std::time::Duration,
+    ) -> Result<Self, AdbError> {
+        tokio::time::timeout(dur, Self::read_from(r))
+            .await
+            .map_err(|_| AdbError::Protocol("等待电视 ADB 响应超时".into()))?
+    }
 }
 
 /// 统一 ADB 客户端会话（底层可为 5555 明文 TcpStream 或 Android 11+ TLS 1.3 流）
@@ -191,7 +200,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AdbSession<S> {
             .await?;
 
         loop {
-            let msg = AdbMessage::read_from(&mut self.stream).await?;
+            let msg =
+                AdbMessage::read_from_timeout(&mut self.stream, std::time::Duration::from_secs(15))
+                    .await?;
             match msg.command {
                 A_OKAY if msg.arg1 == local_id => return Ok((local_id, msg.arg0)),
                 A_CLSE if msg.arg1 == local_id => {
@@ -202,12 +213,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AdbSession<S> {
         }
     }
 
-    /// 执行远端 shell 命令并收集完整标准输出
+    /// 执行远端 shell 命令并收集完整标准输出（兼容低性能老电视 pm install 耗时，单包超时 60s）
     pub async fn shell(&mut self, cmd: &str) -> Result<String, AdbError> {
         let (local_id, remote_id) = self.open_channel(&format!("shell:{cmd}")).await?;
         let mut output = Vec::new();
         loop {
-            let msg = AdbMessage::read_from(&mut self.stream).await?;
+            let msg =
+                AdbMessage::read_from_timeout(&mut self.stream, std::time::Duration::from_secs(60))
+                    .await?;
             match msg.command {
                 A_WRTE if msg.arg1 == local_id => {
                     output.extend_from_slice(&msg.data);
@@ -285,7 +298,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AdbSession<S> {
         // 4. 等待设备回 OKAY 或 FAIL
         let mut sync_resp = Vec::new();
         while sync_resp.len() < 8 {
-            let msg = AdbMessage::read_from(&mut self.stream).await?;
+            let msg =
+                AdbMessage::read_from_timeout(&mut self.stream, std::time::Duration::from_secs(30))
+                    .await?;
             match msg.command {
                 A_WRTE if msg.arg1 == local_id => {
                     sync_resp.extend_from_slice(&msg.data);
@@ -326,7 +341,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AdbSession<S> {
                 .write_to(&mut self.stream)
                 .await?;
             loop {
-                let msg = AdbMessage::read_from(&mut self.stream).await?;
+                let msg = AdbMessage::read_from_timeout(
+                    &mut self.stream,
+                    std::time::Duration::from_secs(20),
+                )
+                .await?;
                 match msg.command {
                     A_OKAY if msg.arg1 == local_id => break,
                     A_CLSE if msg.arg1 == local_id => {

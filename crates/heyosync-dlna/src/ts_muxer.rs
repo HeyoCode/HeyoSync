@@ -61,7 +61,7 @@ impl LiveTsMuxer {
         ];
         let crc = mpeg2_crc32(&pat_sec);
         pat_sec.extend_from_slice(&crc.to_be_bytes());
-        self.write_psi_packet(PID_PAT, &pat_sec, &mut self.cc_pat.clone(), out);
+        self.write_psi_packet(PID_PAT, &pat_sec, self.cc_pat, out);
         self.cc_pat = (self.cc_pat + 1) & 0x0F;
 
         // === PMT（视频 H.264 0x1B + 音频 AAC ADTS 0x0F）===
@@ -87,12 +87,11 @@ impl LiveTsMuxer {
         ];
         let crc = mpeg2_crc32(&pmt_sec);
         pmt_sec.extend_from_slice(&crc.to_be_bytes());
-        let cc = self.cc_pmt;
-        self.write_psi_packet(PID_PMT, &pmt_sec, &cc, out);
+        self.write_psi_packet(PID_PMT, &pmt_sec, self.cc_pmt, out);
         self.cc_pmt = (self.cc_pmt + 1) & 0x0F;
     }
 
-    fn write_psi_packet(&self, pid: u16, section: &[u8], cc: &u8, out: &mut Vec<u8>) {
+    fn write_psi_packet(&self, pid: u16, section: &[u8], cc: u8, out: &mut Vec<u8>) {
         let mut pkt = [0xFFu8; TS_PACKET_SIZE];
         pkt[0] = 0x47;
         pkt[1] = 0x40 | ((pid >> 8) as u8 & 0x1F); // payload_unit_start_indicator = 1
@@ -243,16 +242,18 @@ mod tests {
         let mut muxer = LiveTsMuxer::new();
         let fake_idr = vec![0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0x99, 0x11];
         let ts_v = muxer.mux_video_h264(&fake_idr, 1_000_000, true);
-        assert_eq!(ts_v.len() % TS_PACKET_SIZE, 0);
+        let (chunks, rem) = ts_v.as_chunks::<TS_PACKET_SIZE>();
+        assert!(rem.is_empty());
         // 至少包含 PAT + PMT + 1 个视频包
-        assert!(ts_v.len() >= TS_PACKET_SIZE * 3);
-        for chunk in ts_v.chunks_exact(TS_PACKET_SIZE) {
+        assert!(chunks.len() >= 3);
+        for chunk in chunks {
             assert_eq!(chunk[0], 0x47, "每个 TS 包必须以 0x47 同步字节开头");
         }
 
         let fake_adts = vec![0xFF, 0xF1, 0x4C, 0x80, 0x02, 0x1F, 0xFC, 0xAA, 0xBB];
         let ts_a = muxer.mux_audio_adts(&fake_adts, 1_000_000);
-        assert_eq!(ts_a.len() % TS_PACKET_SIZE, 0);
-        assert_eq!(ts_a[0], 0x47);
+        let (a_chunks, a_rem) = ts_a.as_chunks::<TS_PACKET_SIZE>();
+        assert!(a_rem.is_empty());
+        assert!(!a_chunks.is_empty() && a_chunks[0][0] == 0x47);
     }
 }

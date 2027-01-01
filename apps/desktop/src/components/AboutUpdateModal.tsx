@@ -19,9 +19,9 @@ interface AboutUpdateModalProps {
 
 const FALLBACK_META: AppMetaInfo = {
   appName: 'HeyoSync',
-  version: '0.1.2',
-  embeddedTvVersion: '0.1.5',
-  embeddedTvVersionCode: 6,
+  version: '0.2.0',
+  embeddedTvVersion: '0.1.7',
+  embeddedTvVersionCode: 8,
   author: 'Heyo',
   license: 'MIT License',
   githubRepoUrl: 'https://github.com/HeyoCode/HeyoSync',
@@ -74,7 +74,9 @@ export function AboutUpdateModal({
   }, [initialUpdate]);
 
   useEffect(() => {
-    if (!open || !isTauriRuntime()) return;
+    if (!open) return;
+    setCheckError(null);
+    if (!isTauriRuntime()) return;
     api
       .getAppMeta()
       .then((m) => {
@@ -83,6 +85,15 @@ export function AboutUpdateModal({
       })
       .catch(() => {});
   }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !updating) onClose();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [open, updating, onClose]);
 
   useEffect(() => {
     if (!open || !isTauriRuntime()) return;
@@ -220,7 +231,7 @@ export function AboutUpdateModal({
         {/* 标题栏 */}
         <div className="about-head">
           <div className="about-brand">
-            <div className="brand-dot" style={{ width: 32, height: 32, borderRadius: 10 }}>
+            <div className="brand-icon" style={{ width: 32, height: 32, borderRadius: 10 }}>
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1">
                 <rect x="2.5" y="4.5" width="19" height="13" rx="2.5" />
                 <path d="M8 20h8" strokeLinecap="round" />
@@ -360,10 +371,13 @@ export function AboutUpdateModal({
             <div className="update-progress">
               <div className="update-prog-row">
                 <span>{progress.message}</span>
-                <span className="num">{progress.percent}%</span>
+                <span className="num">{Math.min(100, Math.max(0, Math.round(progress.percent)))}%</span>
               </div>
               <div className="update-prog-track">
-                <div className="update-prog-bar" style={{ width: `${progress.percent}%` }} />
+                <div
+                  className="update-prog-bar"
+                  style={{ width: `${Math.min(100, Math.max(0, progress.percent))}%` }}
+                />
               </div>
             </div>
           )}

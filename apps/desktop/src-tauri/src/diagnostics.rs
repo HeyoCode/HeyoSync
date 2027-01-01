@@ -89,9 +89,7 @@ pub async fn run_full_diagnostics(
     });
     let audio_fut = tokio::task::spawn_blocking(list_playback_endpoints);
     let tv_fut = async move {
-        let Some(dev) = tv_probe_dev else {
-            return None;
-        };
+        let dev = tv_probe_dev?;
         let mut reachable = Vec::new();
         if probe_tcp(dev.ip, 19840).await {
             reachable.push("HeyoSync TV (19840)");

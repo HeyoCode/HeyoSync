@@ -39,7 +39,7 @@ pub fn clear_recovery_record(path: &Path) {
 /// 设置或取消系统默认物理播放设备的端点静音状态（返回更改前的原始静音状态）
 #[cfg(windows)]
 pub fn set_endpoint_mute(device_id: Option<&str>, mute: bool) -> Result<bool, String> {
-    use windows::core::{PCWSTR, PWSTR};
+    use windows::core::PCWSTR;
     use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
     use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
     use windows::Win32::System::Com::{
@@ -64,7 +64,6 @@ pub fn set_endpoint_mute(device_id: Option<&str>, mute: bool) -> Result<bool, St
                 .map_err(|e| format!("未检测到默认物理播放设备: {e}"))?
         };
 
-        let _unused: Option<PWSTR> = None;
         let vol: IAudioEndpointVolume = device
             .Activate(CLSCTX_ALL, None)
             .map_err(|e| format!("激活 IAudioEndpointVolume 失败: {e}"))?;

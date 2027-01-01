@@ -51,17 +51,17 @@ object TvI18n {
     }
 
     /** 鉴权通过后正式生效并持久化至 SharedPreferences */
-    fun setLanguage(context: Context, raw: String): Boolean {
+    fun setLanguage(context: Context, raw: String) {
         val next = normalize(raw)
-        val changed = next != currentLang || next != persistedLang
         currentLang = next
         persistedLang = next
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_LANG, next)
             .apply()
-        return changed
     }
+
+    fun noLanConnection(): String = if (isEnglish) "Waiting for LAN" else "未连接局域网"
 
     val isEnglish: Boolean
         get() = currentLang == "en"

@@ -27,13 +27,30 @@ Write-Host "=================================================" -ForegroundColor 
 Write-Host "  HeyoSync v$Version Windows 发布流水线启动" -ForegroundColor Cyan
 Write-Host "=================================================" -ForegroundColor Cyan
 
+# 0. 校验 Android TV 版本号在 Gradle / Rust 后端三处严格一致
+$GradleContent = Get-Content (Join-Path $RepoRoot "apps\tv-android\app\build.gradle.kts") -Raw
+$UpdaterContent = Get-Content (Join-Path $RepoRoot "apps\desktop\src-tauri\src\updater.rs") -Raw
+$TauriLibContent = Get-Content (Join-Path $RepoRoot "apps\desktop\src-tauri\src\lib.rs") -Raw
+if (($GradleContent -match 'versionCode\s*=\s*(\d+)') -and ($TauriLibContent -match 'EMBEDDED_TV_VERSION_CODE:\s*u32\s*=\s*(\d+)')) {
+    if ($GradleContent -notmatch "versionCode\s*=\s*$([regex]::Match($TauriLibContent, 'EMBEDDED_TV_VERSION_CODE:\s*u32\s*=\s*(\d+)').Groups[1].Value)\b") {
+        throw "版本一致性门禁拦截：build.gradle.kts 的 versionCode 与 lib.rs 的 EMBEDDED_TV_VERSION_CODE 不一致！"
+    }
+}
+$GradleVerName = [regex]::Match($GradleContent, 'versionName\s*=\s*"([^"]+)"').Groups[1].Value
+$UpdaterTvVer = [regex]::Match($UpdaterContent, 'EMBEDDED_TV_VERSION:\s*&str\s*=\s*"([^"]+)"').Groups[1].Value
+if ($GradleVerName -ne $UpdaterTvVer) {
+    throw "版本一致性门禁拦截：build.gradle.kts versionName ($GradleVerName) != updater.rs EMBEDDED_TV_VERSION ($UpdaterTvVer)"
+}
+
 # 1. 构建并校验双 ARM ABI Android TV APK (<= 14 MB)
 Write-Host "`n[1/5] 构建并校验 HeyoSync TV Release APK..." -ForegroundColor Yellow
 & "$PSScriptRoot\build-embed-apk.ps1" -MaxApkSizeMB $MaxApkMB
 if ($LASTEXITCODE -ne 0) { throw "TV APK 构建或体积门禁失败" }
 
-# 2. 全量 Rust Workspace 单元测试
-Write-Host "`n[2/5] 运行 Rust Workspace 全量单元测试..." -ForegroundColor Yellow
+# 2. 全量 Rust Clippy 零警告与 Workspace 单元测试
+Write-Host "`n[2/5] 运行 Rust Clippy 零警告检查与全量单元测试..." -ForegroundColor Yellow
+cargo clippy --workspace --all-targets -- -D warnings
+if ($LASTEXITCODE -ne 0) { throw "Rust Clippy 存在警告或错误，终止发版" }
 cargo test --workspace
 if ($LASTEXITCODE -ne 0) { throw "Rust 单元测试失败，终止发版" }
 

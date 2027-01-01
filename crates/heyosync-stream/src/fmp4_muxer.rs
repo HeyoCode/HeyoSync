@@ -236,6 +236,7 @@ fn write_audio_trak(moov: &mut Vec<u8>, cfg: &AudioCodecConfig) {
 }
 
 fn write_esds(out: &mut Vec<u8>, asc: &[u8]) {
+    debug_assert!(asc.len() <= 64, "AudioSpecificConfig 长度超出单字节描述上限");
     write_full_box(out, b"esds", 0, 0, |b| {
         let dec_spec_len = asc.len() as u8;
         let dec_cfg_len = 13 + 2 + dec_spec_len;
@@ -283,29 +284,41 @@ fn write_empty_sample_tables(stbl: &mut Vec<u8>) {
 
 /// 将单帧视频（Annex-B）或音频（Raw AAC-LC）封装为独立低延迟 `moof + mdat` 分片
 pub fn build_media_segment(seq_no: u32, pkt: &EncodedPacket, base_pts_us: u64) -> Option<Vec<u8>> {
+    use std::borrow::Cow;
+
     let rel_us = pkt.pts_us.saturating_sub(base_pts_us);
-    let (track_id, decode_time, duration, sample_flags, payload) = match pkt.kind {
-        EncodedKind::VideoH264 => {
-            let avcc = annexb_to_avcc_sample(&pkt.data);
-            if avcc.is_empty() {
-                return None;
+    let (track_id, decode_time, duration, sample_flags, payload): (u32, u64, u32, u32, Cow<'_, [u8]>) =
+        match pkt.kind {
+            EncodedKind::VideoH264 => {
+                let avcc = annexb_to_avcc_sample(&pkt.data);
+                if avcc.is_empty() {
+                    return None;
+                }
+                let dts = rel_us.saturating_mul(VIDEO_TIMESCALE as u64) / 1_000_000;
+                // 赋予 280ms 连续覆盖时长：MSE segments 模式下新帧按 tfdt 自动无缝截断前帧尾部，
+                // 彻底消除静态 VFR 4fps（250ms 心跳间隔）下的 TimeRanges 空洞与周期性硬 Seek
+                let dur = ((pkt.duration_us.max(280_000)).saturating_mul(VIDEO_TIMESCALE as u64)
+                    / 1_000_000) as u32;
+                // keyframe: sample_depends_on=2 (independent); non-keyframe: sample_is_non_sync_sample=1
+                let flags: u32 = if pkt.is_keyframe { 0x0200_0000 } else { 0x0101_0000 };
+                (VIDEO_TRACK_ID, dts, dur, flags, Cow::Owned(avcc))
             }
-            let dts = rel_us.saturating_mul(VIDEO_TIMESCALE as u64) / 1_000_000;
-            let dur = ((pkt.duration_us.max(10_000)).saturating_mul(VIDEO_TIMESCALE as u64)
-                / 1_000_000) as u32;
-            // keyframe: sample_depends_on=2 (independent); non-keyframe: sample_is_non_sync_sample=1
-            let flags: u32 = if pkt.is_keyframe { 0x0200_0000 } else { 0x0101_0000 };
-            (VIDEO_TRACK_ID, dts, dur, flags, avcc)
-        }
-        EncodedKind::AudioAac => {
-            if pkt.data.is_empty() {
-                return None;
+            EncodedKind::AudioAac => {
+                if pkt.data.is_empty() {
+                    return None;
+                }
+                let dts = rel_us.saturating_mul(AUDIO_TIMESCALE as u64) / 1_000_000;
+                let dur = 1024u32; // AAC-LC 固定 1024 samples
+                (
+                    AUDIO_TRACK_ID,
+                    dts,
+                    dur,
+                    0x0200_0000u32,
+                    Cow::Borrowed(pkt.data.as_slice()),
+                )
             }
-            let dts = rel_us.saturating_mul(AUDIO_TIMESCALE as u64) / 1_000_000;
-            let dur = 1024u32; // AAC-LC 固定 1024 samples
-            (AUDIO_TRACK_ID, dts, dur, 0x0200_0000u32, pkt.data.clone())
-        }
-    };
+            EncodedKind::VideoHevc | EncodedKind::AudioPcmS16Le => return None,
+        };
 
     let mut out = Vec::with_capacity(128 + payload.len());
     let mut trun_data_offset_pos = 0usize;
@@ -356,9 +369,11 @@ mod tests {
     #[test]
     fn builds_valid_fmp4_init_and_media_boxes() {
         let vcfg = VideoCodecConfig {
+            codec: heyosync_codec::VideoCodecKind::H264,
             width: 1920,
             height: 1080,
             fps: 30,
+            vps: None,
             sps: vec![0x67, 0x4D, 0x40, 0x28, 0x95, 0xA0],
             pps: vec![0x68, 0xEE, 0x3C, 0x80],
         };

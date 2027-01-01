@@ -85,15 +85,9 @@ export interface CaptureSourceInfo {
   isPrimary: boolean;
   isHdr: boolean;
   monitorIndex: number | null;
+  deviceName?: string | null;
   hwnd: number | null;
   pid: number | null;
-}
-
-export interface AudioEndpointInfo {
-  id: string;
-  name: string;
-  isDefault: boolean;
-  isVirtual: boolean;
 }
 
 export interface LiveSessionDto {
@@ -272,7 +266,7 @@ export interface UpdateProgressEvent {
 }
 
 export const DEFAULT_SNAPSHOT: AppStateSnapshot = {
-  version: '0.1.2',
+  version: '0.2.0',
   hostLanIp: null,
   firewallAllowed: true,
   devices: [],
@@ -345,7 +339,6 @@ export const api = {
 
   // Phase 2/3：实时画面捕获、硬件编码、双层防回声与三通道（HeyoSync TV / 网页极速 / DLNA-TS）
   listCaptureSources: () => invoke<CaptureSourceInfo[]>('list_capture_sources'),
-  listAudioEndpoints: () => invoke<AudioEndpointInfo[]>('list_audio_endpoints'),
   startLiveCast: (req: {
     sourceId: string;
     transport: LiveTransportMode;
@@ -367,7 +360,6 @@ export const api = {
     pairPort?: number | null;
     pairCode?: string | null;
   }) => invoke<DeployResult>('adb_deploy_tv', { req }),
-  adbLaunchTv: (deviceId: string) => invoke<void>('adb_launch_tv', { deviceId }),
 
   stopSession: () => invoke<void>('stop_session'),
   cancelPinPairing: () => invoke<void>('cancel_pin_pairing'),
@@ -410,6 +402,8 @@ export const api = {
     listen<UpdateProgressEvent>('heyosync://update-progress', (e) => cb(e.payload)),
   onOpenAbout: (cb: () => void): Promise<UnlistenFn> =>
     listen('heyosync://open-about', () => cb()),
+  onTvSessionEnded: (cb: (reason: string) => void): Promise<UnlistenFn> =>
+    listen<string>('heyosync://tv-session-ended', (e) => cb(e.payload)),
 };
 
 /** 格式化秒数为 HH:MM:SS 或 MM:SS */

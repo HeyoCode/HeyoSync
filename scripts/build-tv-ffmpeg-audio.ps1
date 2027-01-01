@@ -61,9 +61,9 @@ if [ ! -d ffmpeg ]; then
   git clone --depth 1 --branch "$FfmpegTag" https://git.ffmpeg.org/ffmpeg.git ffmpeg
 fi
 
-# 严格 LGPL 2.1 裁剪参数（仅 armeabi-v7a + arm64-v8a，严禁 --enable-gpl / --enable-nonfree）
+# 严格 LGPL 2.1 裁剪参数（仅 armeabi-v7a + arm64-v8a，严禁 --enable-gpl / --enable-nonfree；NDK API 21 对齐 minSdk = 21）
 export COMMON_OPTIONS="--disable-gpl --disable-nonfree --disable-programs --disable-doc --disable-avdevice --disable-avformat --disable-postproc --disable-avfilter --disable-network --disable-everything --enable-swresample --enable-shared"
-./build_ffmpeg.sh "\$FFMPEG_MODULE_PATH" "\$NDK" linux-x86_64 24 $decArg
+./build_ffmpeg.sh "\$FFMPEG_MODULE_PATH" "\$NDK" linux-x86_64 21 $decArg
 
 cd "\$WORK/media3"
 ./gradlew :lib-decoder-ffmpeg:assembleRelease

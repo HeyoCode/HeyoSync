@@ -50,13 +50,9 @@ pub fn is_virtual_interface(name: &str, ip: Ipv4Addr) -> bool {
     }
     let oct = ip.octets();
     // 169.254.0.0/16 APIPA 链路本地；100.64.0.0/10 常见 VPN/Tailscale CGNAT；198.18.0.0/15 Clash Fake-IP
-    if (oct[0] == 169 && oct[1] == 254)
+    (oct[0] == 169 && oct[1] == 254)
         || (oct[0] == 100 && (oct[1] & 0xC0) == 64)
         || (oct[0] == 198 && (oct[1] & 0xFE) == 18)
-    {
-        return true;
-    }
-    false
 }
 
 /// 判断是否更可能是有线以太网网卡（显式排除含 wlan/wi-fi 的无线接口）
@@ -88,12 +84,7 @@ pub fn same_subnet(a: Ipv4Addr, b: Ipv4Addr, mask: Ipv4Addr) -> bool {
 
 /// 为候选局域网网卡打分（越高越优先）
 fn score_interface(name: &str, ip: Ipv4Addr, is_virtual: bool, is_wired: bool) -> i32 {
-    let mut s = 0;
-    if is_virtual {
-        s -= 1000;
-    } else {
-        s += 500;
-    }
+    let mut s = if is_virtual { -1000 } else { 500 };
     if is_wired {
         s += 120;
     }
@@ -149,7 +140,7 @@ pub fn list_lan_interfaces() -> Vec<LocalInterface> {
         })
         .collect();
 
-    list.sort_by(|a, b| b.score.cmp(&a.score));
+    list.sort_by_key(|a| std::cmp::Reverse(a.score));
     list
 }
 

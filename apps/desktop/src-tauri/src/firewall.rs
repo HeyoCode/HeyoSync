@@ -265,11 +265,9 @@ mod tests {
     fn encodes_utf16le_base64_for_powershell() {
         let b64 = encode_ps_utf16le_base64("Write-Output 'OK'");
         let raw = B64.decode(&b64).unwrap();
-        assert_eq!(raw.len() % 2, 0);
-        let units: Vec<u16> = raw
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
+        let (pairs, rem) = raw.as_chunks::<2>();
+        assert!(rem.is_empty());
+        let units: Vec<u16> = pairs.iter().map(|c| u16::from_le_bytes(*c)).collect();
         assert_eq!(String::from_utf16(&units).unwrap(), "Write-Output 'OK'");
     }
 

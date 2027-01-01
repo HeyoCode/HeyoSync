@@ -7,13 +7,17 @@ pub mod audio_virtual;
 pub mod convert;
 pub mod dxgi;
 pub mod enumerate;
+pub mod gpu_vp;
 pub mod source;
 pub mod wgc;
 
 pub use audio_guard::{force_recover_system_audio, recover_if_dirty};
+pub use audio_loopback::{AAC_FRAME_SAMPLES, LPCM_10MS_SAMPLES};
 pub use audio_virtual::{detect_installed_virtual_sink, list_playback_endpoints, AudioEndpointInfo};
 pub use enumerate::list_capture_sources;
-pub use source::{CaptureError, CaptureSourceInfo, CaptureSourceKind, CapturedVideoFrame, VideoCaptureSource};
+pub use source::{
+    CaptureError, CaptureSourceInfo, CaptureSourceKind, CapturedFrameView, VideoCaptureSource,
+};
 
 #[cfg(windows)]
 pub use audio_router::{ActiveAudioRouter, AudioRouterInfo};
@@ -28,7 +32,11 @@ pub fn open_capture_source(src: &CaptureSourceInfo) -> Result<Box<dyn VideoCaptu
     match src.kind {
         CaptureSourceKind::Monitor => {
             let idx = src.monitor_index.unwrap_or(0);
-            Ok(Box::new(DxgiMonitorCapturer::open(idx, src.title.clone())?))
+            Ok(Box::new(DxgiMonitorCapturer::open(
+                idx,
+                src.device_name.as_deref(),
+                src.title.clone(),
+            )?))
         }
         CaptureSourceKind::Window => {
             let hwnd = src.hwnd.ok_or(CaptureError::TargetGone)?;

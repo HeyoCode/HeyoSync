@@ -4,7 +4,6 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
-    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!-- 仅在用户主动于设置页开启「开机自动进入待机页」时生效，严禁常驻后台服务与悬浮窗 -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 

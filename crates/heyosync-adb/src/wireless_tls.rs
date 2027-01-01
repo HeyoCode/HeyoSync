@@ -196,7 +196,7 @@ pub async fn connect_wireless_tls(
     .write_to(&mut tcp)
     .await?;
 
-    let first = AdbMessage::read_from(&mut tcp).await?;
+    let first = AdbMessage::read_from_timeout(&mut tcp, Duration::from_secs(12)).await?;
     if first.command != A_STLS {
         return Err(AdbError::Protocol(format!(
             "预期设备发起 A_STLS 升级，实际收到 0x{:08x}",
@@ -235,13 +235,17 @@ async fn write_pairing_packet(
 
 async fn read_pairing_packet(stream: &mut TlsStream<TcpStream>) -> Result<(u8, Vec<u8>), AdbError> {
     let mut hdr = [0u8; PAIRING_HEADER_SIZE];
-    stream.read_exact(&mut hdr).await?;
+    tokio::time::timeout(Duration::from_secs(15), stream.read_exact(&mut hdr))
+        .await
+        .map_err(|_| AdbError::Pairing("等待电视无线配对响应超时".into()))??;
     let pkt_type = hdr[1];
     let len = u32::from_be_bytes(hdr[2..6].try_into().unwrap()) as usize;
     if len > 32 * 1024 {
         return Err(AdbError::Pairing(format!("配对数据包长度异常: {len}")));
     }
     let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload).await?;
+    tokio::time::timeout(Duration::from_secs(15), stream.read_exact(&mut payload))
+        .await
+        .map_err(|_| AdbError::Pairing("读取电视无线配对负载超时".into()))??;
     Ok((pkt_type, payload))
 }

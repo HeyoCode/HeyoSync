@@ -85,15 +85,27 @@ export function LiveStageView({
         ? bi('双端发声', 'Both')
         : bi('电视静音', 'TV Muted');
 
+  const isHevcSession = /hevc|h\.?265/i.test(session.encoderName);
+  const isVfrIdle =
+    fps !== null && fps > 0 && fps <= 6 && (session.encodeFps ?? 60) >= 30;
+  const fpsDisplay =
+    fps !== null
+      ? isVfrIdle
+        ? bi(`${fps} fps 静态省流`, `${fps} fps Idle VFR`)
+        : `${fps} fps`
+      : null;
+
   const metricsLabel = [
     resLabel,
     session.tvConnectedName
-      ? bi('TV 直连', 'TV Direct')
+      ? isHevcSession
+        ? 'TV · HEVC'
+        : bi('TV 直连', 'TV Direct')
       : session.isHardware
         ? bi('硬编', 'HW Enc')
         : bi('软编', 'SW Enc'),
     latencyMs ? `${latencyMs} ms` : null,
-    fps ? `${fps} fps` : null,
+    fpsDisplay,
     bitrateMbps !== null ? `${bitrateMbps.toFixed(1)} Mbps` : null,
     !session.tvConnectedName ? (isEn ? `${webViewers} viewers` : `${webViewers} 端在线`) : null,
   ]
@@ -103,7 +115,7 @@ export function LiveStageView({
   const tvOutdated =
     session.tvVersionCode !== undefined &&
     session.tvVersionCode !== null &&
-    session.tvVersionCode < 6;
+    session.tvVersionCode < 8;
 
   return (
     <section className="substage" ref={rootRef}>
@@ -111,8 +123,8 @@ export function LiveStageView({
         <div className="cinema-hint-bar">
           <span className="cinema-hint-text">
             {bi(
-              '建议一键升级电视端至 v0.1.5，解锁 2K/4K 点对点超清与多语言自动跟随',
-              'Upgrade HeyoSync TV to v0.1.5 to unlock native 2K/4K & automatic language sync',
+              '建议一键升级电视端至 v0.1.7，解锁硬件 HEVC 4K60 省流、48kHz 无损 LPCM 与唇音锁相',
+              'Upgrade HeyoSync TV to v0.1.7 for HW HEVC 4K60, lossless 48kHz LPCM & A/V sync lock',
             )}
           </span>
           <button type="button" className="diag-mini-btn" onClick={onOpenAdb}>
@@ -155,10 +167,15 @@ export function LiveStageView({
               <div style={{ marginTop: 6, fontSize: 12.5, color: 'rgba(248,250,252,0.68)' }}>
                 {session.dlnaLiveUrl
                   ? bi('DLNA 实时流 + 网页极速端同步就绪', 'DLNA live stream & Web Receiver ready')
-                  : bi(
-                      '网页极速接收端就绪 · 打开右侧「网页码」扫码观看',
-                      'Web Receiver ready · Click "Web Cast" below to view QR code',
-                    )}
+                  : isHevcSession
+                    ? bi(
+                        '硬件 HEVC (H.265) 超清直连电视中 · 静态桌面自动节能省流',
+                        'Hardware HEVC (H.265) direct to TV · Auto VFR power-saving on static desktop',
+                      )
+                    : bi(
+                        '网页极速接收端就绪 · 打开下方「网页码」扫码观看',
+                        'Web Receiver ready · Click "Web QR" below to view QR code',
+                      )}
               </div>
             </div>
           )}
@@ -239,7 +256,14 @@ export function LiveStageView({
             type="button"
             className="dock-btn"
             onClick={onOpenWebCode}
-            data-tip={bi('查看局域网网页免装二维码与短链接', 'Show LAN Web Cast QR & URL')}
+            data-tip={
+              isHevcSession
+                ? bi(
+                    '当前为电视专属 HEVC 超清直连；如需网页免装观看请返回首页选「网页免装」通道',
+                    'Active TV-only HEVC stream; use "Web Cast" mode on Home for browser viewing',
+                  )
+                : bi('查看局域网网页免装二维码与短链接', 'Show LAN Web Cast QR & URL')
+            }
           >
             {bi('网页码', 'Web QR')}
           </button>

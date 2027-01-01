@@ -130,9 +130,10 @@ pub fn setup_tray(app: &AppHandle, lang: &str) -> tauri::Result<()> {
                 let _ = heyosync_capture::force_recover_system_audio();
             }
             "quit" => {
-                let _ = heyosync_capture::force_recover_system_audio();
-                ALLOW_APP_EXIT.store(true, Ordering::SeqCst);
-                app.exit(0);
+                let app_clone = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    crate::graceful_quit(app_clone).await;
+                });
             }
             _ => {}
         })

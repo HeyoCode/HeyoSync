@@ -43,6 +43,16 @@ export function AdbModal({ open, selectedDevice, onClose, onToast }: AdbModalPro
   });
   const maskRef = useRef<HTMLDivElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
+  const closeTimerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -87,14 +97,19 @@ export function AdbModal({ open, selectedDevice, onClose, onToast }: AdbModalPro
 
   useEffect(() => {
     if (!open || !isTauriRuntime()) return;
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     api
-      .onAdbProgress((p) => setProgress(p))
+      .onAdbProgress((p) => {
+        if (!disposed) setProgress(p);
+      })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) fn();
+        else unlisten = fn;
       })
       .catch(() => {});
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
     };
   }, [open]);
@@ -177,7 +192,11 @@ export function AdbModal({ open, selectedDevice, onClose, onToast }: AdbModalPro
     try {
       const res = await api.adbDeployTv(req);
       onToast(res.message);
-      window.setTimeout(() => onClose(), 1000);
+      if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = window.setTimeout(() => {
+        closeTimerRef.current = null;
+        onClose();
+      }, 1000);
     } catch (err) {
       const msg = String(err);
       setProgress({ stage: 'error', percent: 0, message: msg });

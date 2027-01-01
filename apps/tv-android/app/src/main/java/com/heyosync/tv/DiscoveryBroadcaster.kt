@@ -42,8 +42,8 @@ class DiscoveryBroadcaster(
 
     val appVersionName: String
         get() = runCatching {
-            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0.1.4"
-        }.getOrDefault("0.1.4")
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0.1.7"
+        }.getOrDefault("0.1.7")
 
     val appVersionCode: Int
         get() = runCatching {
@@ -54,7 +54,7 @@ class DiscoveryBroadcaster(
                 @Suppress("DEPRECATION")
                 info.versionCode
             }
-        }.getOrDefault(5)
+        }.getOrDefault(8)
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -138,11 +138,11 @@ class DiscoveryBroadcaster(
         private const val TAG = "HeyoSyncDiscovery"
         const val UDP_BEACON_PORT = 19839
 
-        /** 优选有线以太网或 Wi-Fi 真实局域网 IPv4 地址用于待机页展示 */
-        fun findBestLocalIpv4(): String {
+        /** 优选有线以太网或 Wi-Fi 真实局域网 IPv4 地址用于待机页展示（未联网时返回 null 由 TvI18n 渲染双语文案） */
+        fun findBestLocalIpv4(): String? {
             var fallback: String? = null
             runCatching {
-                val ifaces = NetworkInterface.getNetworkInterfaces() ?: return "等待网络连接"
+                val ifaces = NetworkInterface.getNetworkInterfaces() ?: return null
                 while (ifaces.hasMoreElements()) {
                     val nif = ifaces.nextElement()
                     if (!nif.isUp || nif.isLoopback || nif.isVirtual) continue
@@ -160,7 +160,7 @@ class DiscoveryBroadcaster(
                     }
                 }
             }
-            return fallback ?: "未连接局域网"
+            return fallback
         }
     }
 }

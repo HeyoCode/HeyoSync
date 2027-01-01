@@ -217,10 +217,10 @@ if (fs.existsSync(sharpPath)) {
   }
 }
 
-// TCL：来自 Wikimedia File:Logo_of_the_TCL_Corporation.svg（正坐标外框与 userSpaceOnUse 遮罩 100% 对齐，深浅主题镂空锐利）
+// TCL：来自 Wikimedia File:Logo_of_the_TCL_Corporation.svg（合并为单条 fill-rule="evenodd" 镂空路径，零 <mask> 动态 ID、100% 静态缓存）
 entries.tcl = [
   '0 0 68.9 41.1',
-  '<defs><mask id="__M__" maskUnits="userSpaceOnUse" x="0" y="0" width="68.9" height="41.1"><rect width="68.9" height="41.1" fill="#fff"/><g transform="matrix(1 0 0 -1 -263.2 647)" fill="#000"><path transform="translate(273.4 629.4)" d="M0 0h5.4v-9.8h4.9V0h5.4v3.9H0Z"/><path transform="translate(298.7 622.5)" d="M0 0c-1.1 0-2 .3-2.7 1-.7.7-1.2 1.7-1.2 3v.2c0 1.4.5 2.4 1.2 3 .7.7 1.6 1 2.7 1 2.7 0 3.2-1.6 3.4-2.6h4.3c-.1 2.1-1.1 3.5-2.5 4.5-1.4 1-3 1.5-5.2 1.5-2.6 0-4.5-.6-6.1-1.9-1.5-1.3-2.3-3.4-2.3-5.5v-.1c0-2.3.7-4 2.3-5.5 1.5-1.4 3.7-2 6.1-2 2.1 0 4 .5 5.3 1.5 1.4 1.1 2.4 2.6 2.5 4.5H3.4C3.3 1.8 2.8 0 0 0"/><path transform="translate(313.7 623.4)" d="M0 0v9.9h-4.7V-3.7H7.7V0Z"/></g></mask></defs><path mask="url(#__M__)" fill="currentColor" d="M68.9 41.1H0V10.2C0 4.6 4.6 0 10.2 0h58.7Z"/>',
+  '<path fill="currentColor" fill-rule="evenodd" d="M68.9 41.1H0V10.2C0 4.6 4.6 0 10.2 0h58.7ZM10.2 17.6h5.4v9.8h4.9V17.6h5.4v-3.9H10.2ZM35.5 24.5c-1.1 0-2-.3-2.7-1-.7-.7-1.2-1.7-1.2-3v-.2c0-1.4.5-2.4 1.2-3 .7-.7 1.6-1 2.7-1 2.7 0 3.2 1.6 3.4 2.6h4.3c-.1-2.1-1.1-3.5-2.5-4.5-1.4-1-3-1.5-5.2-1.5-2.6 0-4.5.6-6.1 1.9-1.5 1.3-2.3 3.4-2.3 5.5v.1c0 2.3.7 4 2.3 5.5 1.5 1.4 3.7 2 6.1 2 2.1 0 4-.5 5.3-1.5 1.4-1.1 2.4-2.6 2.5-4.5H38.9C38.8 22.7 38.3 24.5 35.5 24.5ZM50.5 23.6v-9.9h-4.7V27.3H58.2V23.6Z"/>',
 ];
 
 // 通用智能电视兜底矢量图标
@@ -243,16 +243,14 @@ type E=readonly[string,string|readonly string[]];
 const D:Record<string,E>={
 ${lines.join(',\n')}
 };
-const C=new Map<string,string>();let q=0;
+const C=new Map<string,string>();
 export function getBrandSvg(s?:string|null):string{
 const k=s==='google-tv'?'googletv':s==='apple-tv'?'appletv':(s||'generic');
-const t=D[k]?k:'generic';const[v,b]=D[t];
-if(typeof b==='string'&&b.includes('__M__'))return \`<svg viewBox="\${v}" aria-hidden="true">\${b.replaceAll('__M__',\`hm\${++q}\`)}</svg>\`;
-const h=C.get(t);if(h)return h;
+const t=D[k]?k:'generic';const h=C.get(t);if(h)return h;
+const[v,b]=D[t];
 const i=typeof b==='string'?(b[0]==='<'?b:\`<path fill="currentColor" d="\${b}"/>\`):b.map(d=>\`<path fill="currentColor" d="\${d}"/>\`).join('');
 const o=\`<svg viewBox="\${v}" aria-hidden="true">\${i}</svg>\`;C.set(t,o);return o;
 }
-export const SUPPORTED_BRAND_COUNT=${Object.keys(entries).length};
 `;
 
 fs.mkdirSync(path.dirname(OUT_FILE), { recursive: true });

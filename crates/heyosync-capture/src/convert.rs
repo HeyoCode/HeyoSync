@@ -3,6 +3,7 @@
 //! 2) 原生 1:1 点对点零缩放极速 BT.709 NV12 直通（2560x1440 文字边缘 100% 锐利无损）；
 //! 3) 跨分辨率 2x2 双线性区域抗锯齿缩放（彻底消除非整数缩放文字断笔与锯齿）。
 
+use std::cell::RefCell;
 use std::sync::OnceLock;
 
 /// 将 IEEE 754 半精度浮点（f16）转为 f32（零外部 crate 依赖）
@@ -70,9 +71,9 @@ fn hdr_f16_lut() -> &'static [u8; 65536] {
     static LUT: OnceLock<Box<[u8; 65536]>> = OnceLock::new();
     LUT.get_or_init(|| {
         let mut table = vec![0u8; 65536].into_boxed_slice();
-        for bits in 0u32..65536 {
+        for (bits, slot) in table.iter_mut().enumerate() {
             let f = f16_to_f32(bits as u16);
-            table[bits as usize] = linear_to_srgb_u8(aces_tonemap_channel(f));
+            *slot = linear_to_srgb_u8(aces_tonemap_channel(f));
         }
         table.try_into().expect("65536 LUT size")
     })
@@ -94,7 +95,12 @@ pub fn rgba16f_hdr_to_bgra8_sdr(
     for y in 0..h {
         let row = &src[y * src_pitch..y * src_pitch + w * 8];
         let out_row = &mut dst_bgra[y * w * 4..(y + 1) * w * 4];
-        for (px_in, px_out) in row.chunks_exact(8).zip(out_row.chunks_exact_mut(4)) {
+        for (px_in, px_out) in row
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(out_row.as_chunks_mut::<4>().0.iter_mut())
+        {
             let r_bits = u16::from_le_bytes([px_in[0], px_in[1]]) as usize;
             let g_bits = u16::from_le_bytes([px_in[2], px_in[3]]) as usize;
             let b_bits = u16::from_le_bytes([px_in[4], px_in[5]]) as usize;
@@ -107,14 +113,23 @@ pub fn rgba16f_hdr_to_bgra8_sdr(
     }
 }
 
-/// 生成标准广播级纯黑 NV12 帧（隐私遮罩用：Y = 16，U/V = 128，零桌面内容泄漏）
-pub fn make_black_nv12(width: u32, height: u32) -> Vec<u8> {
+/// 原地填充或复用标准广播级纯黑 NV12 帧（隐私遮罩用：Y = 16，U/V = 128，零重复堆分配）
+pub fn make_black_nv12_into(width: u32, height: u32, buf: &mut Vec<u8>) {
     let w = (width & !1).max(2) as usize;
     let h = (height & !1).max(2) as usize;
     let y_len = w * h;
-    let uv_len = y_len / 2;
-    let mut buf = vec![16u8; y_len + uv_len];
-    buf[y_len..].fill(128);
+    let total = y_len + y_len / 2;
+    if buf.len() != total {
+        buf.clear();
+        buf.resize(total, 16);
+        buf[y_len..].fill(128);
+    }
+}
+
+/// 生成标准广播级纯黑 NV12 帧（隐私遮罩用：Y = 16，U/V = 128，零桌面内容泄漏）
+pub fn make_black_nv12(width: u32, height: u32) -> Vec<u8> {
+    let mut buf = Vec::new();
+    make_black_nv12_into(width, height, &mut buf);
     buf
 }
 
@@ -218,9 +233,19 @@ fn sample_bilinear_bgr(row_a: &[u8], row_b: &[u8], xt: BilinearTap, wy0: i32, wy
     (b, g, r)
 }
 
-/// 复用目标缓冲区的 BGRA32 -> 等比居中 BT.709 NV12 转换：
+struct CachedTaps {
+    dims: (usize, usize, usize, usize),
+    x_taps: Vec<BilinearTap>,
+    y_taps: Vec<BilinearTap>,
+}
+
+thread_local! {
+    static BILINEAR_TAP_CACHE: RefCell<Option<CachedTaps>> = const { RefCell::new(None) };
+}
+
+/// 复用目标缓冲区与双线性插值系数表的 BGRA32 -> 等比居中 BT.709 NV12 转换：
 /// - 同尺寸自动走 1:1 点对点无损快速路径；
-/// - 跨尺寸走整数定点双线性抗锯齿插值，彻底消除 2K->1080p/720p 文字断笔与锯齿。
+/// - 跨尺寸走缓存系数表的整数定点双线性抗锯齿插值（零每帧堆分配），彻底消除 2K->1080p/720p 文字断笔与锯齿。
 pub fn bgra_to_nv12_scaled_into(
     src_bgra: &[u8],
     src_w: u32,
@@ -257,51 +282,67 @@ pub fn bgra_to_nv12_scaled_into(
         nv12[y_len..].fill(128);
     }
 
-    let x_taps = build_bilinear_taps(fit_w, sw, 4);
-    let y_taps = build_bilinear_taps(fit_h, sh, 1);
-
-    let (y_plane, uv_plane) = nv12.split_at_mut(y_len);
-
-    for fy in (0..fit_h).step_by(2) {
-        let yt0 = y_taps[fy];
-        let yt1 = y_taps[fy + 1];
-
-        let row0_a = &src_bgra[yt0.i0 * src_pitch..yt0.i0 * src_pitch + sw * 4];
-        let row0_b = &src_bgra[yt0.i1 * src_pitch..yt0.i1 * src_pitch + sw * 4];
-        let row1_a = &src_bgra[yt1.i0 * src_pitch..yt1.i0 * src_pitch + sw * 4];
-        let row1_b = &src_bgra[yt1.i1 * src_pitch..yt1.i1 * src_pitch + sw * 4];
-
-        let dy0 = off_y + fy;
-        let (y_row0, y_row1) = y_plane[dy0 * dw..(dy0 + 2) * dw].split_at_mut(dw);
-        let uv_row = &mut uv_plane[(dy0 / 2) * dw..((dy0 / 2) + 1) * dw];
-
-        for fx in (0..fit_w).step_by(2) {
-            let xt0 = x_taps[fx];
-            let xt1 = x_taps[fx + 1];
-
-            let (b00, g00, r00) = sample_bilinear_bgr(row0_a, row0_b, xt0, yt0.w0, yt0.w1);
-            let (b01, g01, r01) = sample_bilinear_bgr(row0_a, row0_b, xt1, yt0.w0, yt0.w1);
-            let (b10, g10, r10) = sample_bilinear_bgr(row1_a, row1_b, xt0, yt1.w0, yt1.w1);
-            let (b11, g11, r11) = sample_bilinear_bgr(row1_a, row1_b, xt1, yt1.w0, yt1.w1);
-
-            let dx0 = off_x + fx;
-            y_row0[dx0] = (((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16).clamp(16, 235) as u8;
-            y_row0[dx0 + 1] =
-                (((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16).clamp(16, 235) as u8;
-            y_row1[dx0] = (((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16).clamp(16, 235) as u8;
-            y_row1[dx0 + 1] =
-                (((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16).clamp(16, 235) as u8;
-
-            let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
-            let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
-            let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
-
-            uv_row[dx0] =
-                (((-26 * r_avg - 87 * g_avg + 112 * b_avg + 128) >> 8) + 128).clamp(16, 240) as u8;
-            uv_row[dx0 + 1] =
-                (((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8) + 128).clamp(16, 240) as u8;
+    BILINEAR_TAP_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let need_rebuild = guard
+            .as_ref()
+            .is_none_or(|c| c.dims != (sw, sh, fit_w, fit_h));
+        if need_rebuild {
+            *guard = Some(CachedTaps {
+                dims: (sw, sh, fit_w, fit_h),
+                x_taps: build_bilinear_taps(fit_w, sw, 4),
+                y_taps: build_bilinear_taps(fit_h, sh, 1),
+            });
         }
-    }
+        let cached = guard.as_ref().unwrap();
+        let x_taps = &cached.x_taps;
+        let y_taps = &cached.y_taps;
+
+        let (y_plane, uv_plane) = nv12.split_at_mut(y_len);
+
+        for fy in (0..fit_h).step_by(2) {
+            let yt0 = y_taps[fy];
+            let yt1 = y_taps[fy + 1];
+
+            let row0_a = &src_bgra[yt0.i0 * src_pitch..yt0.i0 * src_pitch + sw * 4];
+            let row0_b = &src_bgra[yt0.i1 * src_pitch..yt0.i1 * src_pitch + sw * 4];
+            let row1_a = &src_bgra[yt1.i0 * src_pitch..yt1.i0 * src_pitch + sw * 4];
+            let row1_b = &src_bgra[yt1.i1 * src_pitch..yt1.i1 * src_pitch + sw * 4];
+
+            let dy0 = off_y + fy;
+            let (y_row0, y_row1) = y_plane[dy0 * dw..(dy0 + 2) * dw].split_at_mut(dw);
+            let uv_row = &mut uv_plane[(dy0 / 2) * dw..((dy0 / 2) + 1) * dw];
+
+            for fx in (0..fit_w).step_by(2) {
+                let xt0 = x_taps[fx];
+                let xt1 = x_taps[fx + 1];
+
+                let (b00, g00, r00) = sample_bilinear_bgr(row0_a, row0_b, xt0, yt0.w0, yt0.w1);
+                let (b01, g01, r01) = sample_bilinear_bgr(row0_a, row0_b, xt1, yt0.w0, yt0.w1);
+                let (b10, g10, r10) = sample_bilinear_bgr(row1_a, row1_b, xt0, yt1.w0, yt1.w1);
+                let (b11, g11, r11) = sample_bilinear_bgr(row1_a, row1_b, xt1, yt1.w0, yt1.w1);
+
+                let dx0 = off_x + fx;
+                y_row0[dx0] =
+                    (((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                y_row0[dx0 + 1] =
+                    (((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                y_row1[dx0] =
+                    (((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                y_row1[dx0 + 1] =
+                    (((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16).clamp(16, 235) as u8;
+
+                let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
+                let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
+                let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
+
+                uv_row[dx0] = (((-26 * r_avg - 87 * g_avg + 112 * b_avg + 128) >> 8) + 128)
+                    .clamp(16, 240) as u8;
+                uv_row[dx0 + 1] = (((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8) + 128)
+                    .clamp(16, 240) as u8;
+            }
+        }
+    });
 }
 
 /// 一步完成 BGRA32 等比居中贴合缩放并转为标准 BT.709 NV12

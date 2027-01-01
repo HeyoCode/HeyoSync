@@ -157,6 +157,7 @@ mod win_impl {
             is_primary: false,
             is_hdr: false,
             monitor_index: None,
+            device_name: None,
             hwnd: Some(hwnd_val),
             pid: Some(pid),
         });
@@ -198,6 +199,7 @@ mod win_impl {
                 is_primary,
                 is_hdr,
                 monitor_index: Some(idx),
+                device_name: Some(dev_name),
                 hwnd: None,
                 pid: None,
             });

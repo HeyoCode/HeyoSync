@@ -1,6 +1,6 @@
 //! 统一安全部署状态机：检测版本 -> 流式推送 APK -> 远端 SHA-256 核验 -> pm install -> finally 强制清理临时文件 -> am start 自动拉起
 
-use crate::keys::AdbIdentity;
+use crate::keys::{hex_lower, AdbIdentity};
 use crate::protocol::{AdbError, AdbSession};
 use crate::wireless_tls::{connect_legacy_tcp, connect_wireless_tls, pair_wireless_adb};
 use serde::{Deserialize, Serialize};
@@ -213,11 +213,10 @@ where
         });
         session
             .sync_push_file(apk_path, REMOTE_TMP_APK, |sent, total| {
-                let pct = if total > 0 {
-                    25 + ((sent * 48) / total).min(48) as u8
-                } else {
-                    50
-                };
+                let pct = sent
+                    .saturating_mul(48)
+                    .checked_div(total)
+                    .map_or(50, |v| 25 + v.min(48) as u8);
                 on_progress(DeployProgress {
                     stage: "push".into(),
                     percent: pct,
@@ -361,15 +360,6 @@ pub fn parse_version_code(dumpsys: &str) -> Option<u32> {
         }
     }
     None
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
 }
 
 #[cfg(test)]

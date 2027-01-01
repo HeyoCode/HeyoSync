@@ -1,5 +1,6 @@
 package com.heyosync.tv
 
+import android.content.Context
 import android.os.Build
 import android.util.Base64
 import android.util.Log
@@ -8,23 +9,29 @@ import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.security.SecureRandom
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * HeyoSync V1 私有低延迟与直推协议接收服务：
- * - 控制信道 TCP 19840：4 字节大端长度 + UTF-8 JSON（单帧上限 64 KB）
- * - 媒体信道 TCP 19841：20 字节定长 "HYSC" 帧头 + H.264 Annex-B / AAC ADTS（上限 4 MB），独立客户端线程防半开连接假死
+ * - 控制信道 TCP 19840：4 字节大端长度 + UTF-8 JSON（单帧上限 64 KB）；未鉴权连接绝不踢掉在播合法会话；
+ * - 媒体信道 TCP 19841：20 字节定长 "HYSC" 帧头 + H.264 Annex-B / AAC ADTS（上限 4 MB），强制校验已鉴权源 IP + 零分配缓冲复用。
  */
 class StreamServer(
+    private val context: Context,
     private val trustStore: TrustStore,
     private val deviceName: String,
     private val appVersionName: String,
     private val appVersionCode: Int,
     private val ffmpegAudioAvailable: Boolean,
+    private val videoDecoder: LowLatencyVideoDecoder,
     private val listener: Listener
 ) {
     interface Listener {
@@ -33,30 +40,52 @@ class StreamServer(
         fun onPinChallenge(clientName: String, pin: String, onRemoteApprove: () -> Unit, onRemoteReject: () -> Unit)
         fun onPinDismiss()
         fun onClientConnected(clientName: String)
+        fun onClientDisconnected()
         fun onStreamStart(
             width: Int,
             height: Int,
             fps: Int,
+            videoCodec: String,
+            audioCodec: String,
             sampleRate: Int,
             channels: Int,
+            vps: ByteArray?,
             sps: ByteArray?,
             pps: ByteArray?
         )
         fun onPrivacyMask(masked: Boolean)
         fun onStreamStop()
-        fun onMediaPush(url: String, subUrl: String?, title: String)
+        fun onMediaPush(url: String, subUrl: String?, title: String, mediaSeq: Long)
         fun onMediaCmd(action: String, value: String?)
-        fun onVideoFrame(data: ByteArray, ptsUs: Long, isKeyframe: Boolean, isConfig: Boolean)
-        fun onAudioFrame(data: ByteArray, ptsUs: Long)
+        fun onVideoFrame(
+            data: ByteArray,
+            length: Int,
+            ptsUs: Long,
+            isKeyframe: Boolean,
+            isConfig: Boolean,
+            isHevc: Boolean,
+            pooled: Boolean
+        )
+        fun onAudioFrame(data: ByteArray, length: Int, ptsUs: Long, isLpcm: Boolean)
         fun collectTelemetry(): JSONObject
     }
+
+    private class ControlSession(
+        val socket: Socket,
+        val output: DataOutputStream,
+        val clientAddress: InetAddress,
+        val authed: AtomicBoolean = AtomicBoolean(false)
+    )
 
     private val running = AtomicBoolean(false)
     private var ctrlServer: ServerSocket? = null
     private var mediaServer: ServerSocket? = null
     private var ctrlThread: Thread? = null
     private var mediaThread: Thread? = null
-    @Volatile private var activeCtrlSocket: Socket? = null
+    private var ctrlSendExecutor: ExecutorService? = null
+
+    @Volatile private var activeSession: ControlSession? = null
+    @Volatile private var pendingPinSocket: Socket? = null
     @Volatile private var activeMediaSocket: Socket? = null
 
     private val pinCacheLock = Any()
@@ -64,13 +93,13 @@ class StreamServer(
     private var cachedPinCode: String? = null
     private var cachedPinExpiresAt: Long = 0L
 
-    @Volatile private var activeAuthed = false
-    @Volatile private var activeClientOut: DataOutputStream? = null
     private val sendLock = Any()
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
-
+        ctrlSendExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "heyosync-ctrl-sender").apply { isDaemon = true }
+        }
         ctrlThread = Thread({ runControlLoop() }, "heyosync-ctrl-19840").apply {
             isDaemon = true
             start()
@@ -83,45 +112,81 @@ class StreamServer(
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
-        activeAuthed = false
-        runCatching { activeCtrlSocket?.close() }
+        // 1. 先停掉新接入监听与媒体流，但暂时保留已鉴权控制 Socket，
+        //    给刚由 onStop() 排队的 CLIENT_STOP 最多 150ms 优雅写出并 flush，防止桌面误报红字断连故障
+        runCatching { pendingPinSocket?.close() }
         runCatching { activeMediaSocket?.close() }
         runCatching { ctrlServer?.close() }
         runCatching { mediaServer?.close() }
-        activeCtrlSocket = null
+        val sender = ctrlSendExecutor
+        ctrlSendExecutor = null
+        if (sender != null) {
+            runCatching { sender.shutdown() }
+            runCatching { sender.awaitTermination(150, TimeUnit.MILLISECONDS) }
+            runCatching { sender.shutdownNow() }
+        }
+        val oldSess = activeSession
+        activeSession = null
+        oldSess?.authed?.set(false)
+        runCatching { oldSess?.socket?.close() }
+        pendingPinSocket = null
         activeMediaSocket = null
         ctrlServer = null
         mediaServer = null
     }
 
-    /** 电视端 SurfaceView 创建或从后台屏保恢复后，主动请求桌面端立即补发一帧全新 IDR + SPS/PPS */
+    /** 电视端 SurfaceView 创建、屏保恢复或硬解自愈后，串行请求桌面端立即补发一帧全新 IDR + SPS/PPS */
     fun notifyStreamReady() {
-        val out = activeClientOut ?: return
-        Thread({
-            runCatching {
-                sendJson(out, JSONObject().apply {
-                    put("type", "STREAM_READY")
-                })
+        val sess = activeSession ?: return
+        if (!sess.authed.get()) return
+        runCatching {
+            ctrlSendExecutor?.execute {
+                if (sess.authed.get()) {
+                    runCatching {
+                        sendJson(sess.output, JSONObject().apply {
+                            put("type", "STREAM_READY")
+                        })
+                    }
+                }
             }
-        }, "heyosync-send-ready").apply {
-            isDaemon = true
-            start()
         }
     }
 
-    /** 兼容转码模式下，将电视遥控器左右键快进/后退请求回传桌面端重定位 FFmpeg 时间轴 */
-    fun requestRemoteSeek(deltaSec: Int) {
-        val out = activeClientOut ?: return
-        Thread({
-            runCatching {
-                sendJson(out, JSONObject().apply {
-                    put("type", "MEDIA_SEEK_REQ")
-                    put("delta_sec", deltaSec)
-                })
+    /** 电视端遥控器按返回键或退后台主动退出播放时，断开媒体通道并回传 CLIENT_STOP 通知桌面立即停投恢复本机声音 */
+    fun notifyClientStopped() {
+        val oldMedia = activeMediaSocket
+        activeMediaSocket = null
+        runCatching { oldMedia?.close() }
+        val sess = activeSession ?: return
+        if (!sess.authed.get()) return
+        runCatching {
+            ctrlSendExecutor?.execute {
+                if (sess.authed.get()) {
+                    runCatching {
+                        sendJson(sess.output, JSONObject().apply {
+                            put("type", "CLIENT_STOP")
+                        })
+                    }
+                }
             }
-        }, "heyosync-send-seek").apply {
-            isDaemon = true
-            start()
+        }
+    }
+
+    /** 兼容转码模式下，串行保序将电视遥控器左右键快进/后退请求回传桌面端重定位 FFmpeg 时间轴 */
+    fun requestRemoteSeek(deltaSec: Int) {
+        val sess = activeSession ?: return
+        if (!sess.authed.get()) return
+        runCatching {
+            ctrlSendExecutor?.execute {
+                if (sess.authed.get()) {
+                    runCatching {
+                        sendJson(sess.output, JSONObject().apply {
+                            put("type", "MEDIA_SEEK_REQ")
+                            put("delta_sec", deltaSec)
+                        })
+                    }
+                }
+            }
         }
     }
 
@@ -132,9 +197,6 @@ class StreamServer(
             Log.i(TAG, "控制信道已监听 TCP $CONTROL_PORT")
             while (running.get()) {
                 val client = runCatching { ss.accept() }.getOrNull() ?: break
-                val prev = activeCtrlSocket
-                activeCtrlSocket = client
-                runCatching { prev?.close() }
                 Thread({ handleControlClient(client) }, "heyosync-ctrl-client").apply {
                     isDaemon = true
                     start()
@@ -146,13 +208,15 @@ class StreamServer(
     }
 
     private fun handleControlClient(socket: Socket) {
-        socket.tcpNoDelay = true
-        socket.soTimeout = 0
+        var mySession: ControlSession? = null
         var telemetryThread: Thread? = null
+        val clientAlive = AtomicBoolean(true)
         try {
+            socket.tcpNoDelay = true
+            // 握手阶段限定 8s 读超时，杜绝半开连接永久泄漏工作线程
+            socket.soTimeout = 8_000
             val input = DataInputStream(BufferedInputStream(socket.getInputStream()))
             val output = DataOutputStream(socket.getOutputStream())
-            activeClientOut = output
 
             val firstMsg = readJsonFrame(input) ?: return
             if (firstMsg.optString("type") != "HELLO") return
@@ -160,12 +224,18 @@ class StreamServer(
             val clientName = firstMsg.optString("client_name").ifEmpty { "Windows PC" }
             val pubkeyFp = firstMsg.optString("pubkey_fp")
             val helloLang = firstMsg.optString("lang")
-            // 未通过 PIN 鉴权前仅作会话临时预览（persist = false），杜绝局域网未授权设备持久化篡改语言
-            if (helloLang.isNotBlank()) {
-                listener.onLanguageChanged(helloLang, persist = false)
-            }
 
             if (!trustStore.isTrusted(clientId, pubkeyFp)) {
+                val prevPin = pendingPinSocket
+                pendingPinSocket = socket
+                if (prevPin != null && prevPin !== socket) {
+                    runCatching { prevPin.close() }
+                }
+                // 仅当目前没有活跃已鉴权投屏会话时才临时预览 PIN 弹窗语言
+                if (helloLang.isNotBlank() && activeSession?.authed?.get() != true) {
+                    listener.onLanguageChanged(helloLang, persist = false)
+                }
+
                 val cacheKey = "$clientId|$pubkeyFp"
                 val pin = synchronized(pinCacheLock) {
                     val now = System.currentTimeMillis()
@@ -195,11 +265,8 @@ class StreamServer(
                     },
                     onRemoteReject = {
                         synchronized(pinCacheLock) { cachedPinKey = null; cachedPinCode = null }
+                        // 仅标记 rejected，由 250ms 轮询循环优雅发出 AUTH_DENIED 后再关闭 Socket
                         rejected.set(true)
-                        Thread({ runCatching { socket.close() } }, "heyosync-pin-reject").apply {
-                            isDaemon = true
-                            start()
-                        }
                     }
                 )
 
@@ -228,13 +295,15 @@ class StreamServer(
                     } catch (_: java.net.SocketTimeoutException) {
                     }
                 }
-                socket.soTimeout = 0
-                if (activeCtrlSocket === socket) {
+                if (pendingPinSocket === socket) {
+                    pendingPinSocket = null
                     listener.onPinDismiss()
                 }
 
                 if (!approved.get()) {
-                    listener.onLanguageRevert()
+                    if (activeSession?.authed?.get() != true) {
+                        listener.onLanguageRevert()
+                    }
                     runCatching {
                         sendJson(output, JSONObject().apply {
                             put("type", "AUTH_DENIED")
@@ -244,13 +313,29 @@ class StreamServer(
                 }
             }
 
-            // 鉴权通过后正式持久化电脑端语言
+            // 鉴权正式通过：原子替换旧会话（旧连接在此刻才被安全退役，防止未鉴权误连打断在播流）
+            val newSess = ControlSession(socket, output, socket.inetAddress, AtomicBoolean(true))
+            val prevSess = activeSession
+            activeSession = newSess
+            mySession = newSess
+            if (prevSess != null && prevSess !== newSess) {
+                prevSess.authed.set(false)
+                runCatching { prevSess.socket.close() }
+            }
+
             if (helloLang.isNotBlank()) {
                 listener.onLanguageChanged(helloLang, persist = true)
             }
 
-            activeAuthed = true
-            val avcLimits = LowLatencyVideoDecoder.queryHardwareAvcLimits()
+            socket.soTimeout = 0
+            val avcLimits = LowLatencyVideoDecoder.queryHardwareAvcLimits(context)
+            val hevcLimits = LowLatencyVideoDecoder.queryHardwareHevcLimits(context)
+            val videoCodecs = if (hevcLimits != null) listOf("h264", "hevc") else listOf("h264")
+            val audioCodecs = if (ffmpegAudioAvailable) {
+                listOf("lpcm", "ac3", "eac3", "dts", "flac", "aac", "mp3", "pcm", "vorbis", "opus")
+            } else {
+                listOf("lpcm", "aac", "mp3", "pcm")
+            }
             sendJson(output, JSONObject().apply {
                 put("type", "HELLO_ACK")
                 put("device_name", deviceName)
@@ -260,26 +345,31 @@ class StreamServer(
                 put("max_width", avcLimits[0])
                 put("max_height", avcLimits[1])
                 put("max_blocks_per_sec", avcLimits[2])
-                put("video_codecs", JSONArray(listOf("h264")))
-                put(
-                    "audio_ext",
-                    JSONArray(
-                        if (ffmpegAudioAvailable) listOf("ac3", "eac3", "dts", "flac", "aac")
-                        else listOf("aac", "mp3", "pcm")
-                    )
-                )
+                if (hevcLimits != null) {
+                    put("hevc_max_width", hevcLimits[0])
+                    put("hevc_max_height", hevcLimits[1])
+                    put("hevc_max_blocks_per_sec", hevcLimits[2])
+                }
+                put("video_codecs", JSONArray(videoCodecs))
+                put("audio_ext", JSONArray(audioCodecs))
             })
             listener.onClientConnected(clientName)
 
-            val clientAlive = AtomicBoolean(true)
             telemetryThread = Thread({
-                while (running.get() && clientAlive.get()) {
+                while (running.get() && clientAlive.get() && newSess.authed.get()) {
                     try {
                         Thread.sleep(1000)
+                        if (!clientAlive.get() || !newSess.authed.get()) break
                         val t = listener.collectTelemetry()
                         t.put("type", "TELEMETRY")
                         sendJson(output, t)
+                    } catch (_: InterruptedException) {
+                        break
                     } catch (_: Exception) {
+                        // 写失败说明电脑端已断网/拔网线（半开连接），主动关闭 Socket 唤醒阻塞的 readJsonFrame！
+                        if (clientAlive.get()) {
+                            runCatching { socket.close() }
+                        }
                         break
                     }
                 }
@@ -288,7 +378,7 @@ class StreamServer(
                 start()
             }
 
-            while (running.get()) {
+            while (running.get() && newSess.authed.get()) {
                 val msg = readJsonFrame(input) ?: break
                 when (msg.optString("type")) {
                     "CLOCK_PING" -> {
@@ -299,8 +389,12 @@ class StreamServer(
                         })
                     }
                     "STREAM_START" -> {
+                        val vpsB64 = msg.optString("vps_b64")
                         val spsB64 = msg.optString("sps_b64")
                         val ppsB64 = msg.optString("pps_b64")
+                        val vps = vpsB64.takeIf { it.isNotBlank() }?.let {
+                            runCatching { Base64.decode(it, Base64.DEFAULT) }.getOrNull()
+                        }
                         val sps = spsB64.takeIf { it.isNotBlank() }?.let {
                             runCatching { Base64.decode(it, Base64.DEFAULT) }.getOrNull()
                         }
@@ -311,8 +405,11 @@ class StreamServer(
                             width = msg.optInt("width", 1920),
                             height = msg.optInt("height", 1080),
                             fps = msg.optInt("fps", 30),
+                            videoCodec = msg.optString("video", "h264").lowercase(),
+                            audioCodec = msg.optString("audio", "aac").lowercase(),
                             sampleRate = msg.optInt("sample_rate", 48_000),
                             channels = msg.optInt("channels", 2),
+                            vps = vps,
                             sps = sps,
                             pps = pps
                         )
@@ -333,8 +430,9 @@ class StreamServer(
                         val url = msg.optString("url")
                         val sub = msg.optString("sub_url").takeIf { it.isNotBlank() }
                         val title = msg.optString("title").ifBlank { TvI18n.defaultMediaTitle() }
+                        val mediaSeq = msg.optLong("media_seq", 0L)
                         if (url.isNotBlank()) {
-                            listener.onMediaPush(url, sub, title)
+                            listener.onMediaPush(url, sub, title, mediaSeq)
                         }
                     }
                     "MEDIA_CMD" -> {
@@ -351,22 +449,26 @@ class StreamServer(
                     }
                 }
             }
-            clientAlive.set(false)
         } catch (e: Exception) {
-            Log.i(TAG, "控制连接断开: ${e.message}")
+            Log.i(TAG, "控制连接结束: ${e.message}")
         } finally {
-            if (activeCtrlSocket === socket) {
-                activeAuthed = false
-                activeClientOut = null
-                activeCtrlSocket = null
+            clientAlive.set(false)
+            mySession?.authed?.set(false)
+            telemetryThread?.interrupt()
+            runCatching { socket.close() }
+            runCatching { telemetryThread?.join(250) }
+            if (pendingPinSocket === socket) {
+                pendingPinSocket = null
+                listener.onPinDismiss()
+            }
+            if (mySession != null && activeSession === mySession) {
+                activeSession = null
                 val oldMedia = activeMediaSocket
                 activeMediaSocket = null
                 runCatching { oldMedia?.close() }
-                listener.onPinDismiss()
+                listener.onClientDisconnected()
                 listener.onStreamStop()
             }
-            telemetryThread?.interrupt()
-            runCatching { socket.close() }
         }
     }
 
@@ -377,12 +479,20 @@ class StreamServer(
             Log.i(TAG, "媒体信道已监听 TCP $MEDIA_PORT")
             while (running.get()) {
                 val client = runCatching { ss.accept() }.getOrNull() ?: break
-                // 新媒体连接接入时立即关闭可能残留的半开旧连接，并在独立线程处理，绝不阻塞 accept()
+                val sess = activeSession
+                // 严格校验必须存在已鉴权控制会话且源 IP 完全一致，防止局域网陌生连接抢断在播画面
+                if (sess == null || !sess.authed.get() || client.inetAddress != sess.clientAddress) {
+                    runCatching { client.close() }
+                    continue
+                }
                 val prev = activeMediaSocket
                 activeMediaSocket = client
-                runCatching { prev?.close() }
-                Thread({ handleMediaClient(client) }, "heyosync-media-client").apply {
+                if (prev != null && prev !== client) {
+                    runCatching { prev.close() }
+                }
+                Thread({ handleMediaClient(client, sess) }, "heyosync-media-client").apply {
                     isDaemon = true
+                    priority = Thread.MAX_PRIORITY
                     start()
                 }
             }
@@ -391,72 +501,93 @@ class StreamServer(
         }
     }
 
-    private fun handleMediaClient(socket: Socket) {
-        socket.tcpNoDelay = true
-        socket.soTimeout = 15_000
-        socket.receiveBufferSize = 512 * 1024
+    private fun handleMediaClient(socket: Socket, boundSession: ControlSession) {
         try {
-            val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 64 * 1024))
-            val hdr = ByteArray(FRAME_HEADER_LEN)
-            while (running.get()) {
+            socket.tcpNoDelay = true
+            socket.receiveBufferSize = 2 * 1024 * 1024
+            val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 262_144))
+            val hdr = ByteArray(20)
+            val hdrBuf = ByteBuffer.wrap(hdr)
+            var audioScratch = ByteArray(16_384)
+
+            while (running.get() && activeMediaSocket === socket && boundSession.authed.get()) {
                 input.readFully(hdr)
-                if (hdr[0] != 'H'.code.toByte() ||
-                    hdr[1] != 'Y'.code.toByte() ||
-                    hdr[2] != 'S'.code.toByte() ||
-                    hdr[3] != 'C'.code.toByte()
+                if (hdr[0] != 0x48.toByte() || hdr[1] != 0x59.toByte() ||
+                    hdr[2] != 0x53.toByte() || hdr[3] != 0x43.toByte()
                 ) {
-                    Log.w(TAG, "收到非法媒体帧魔数，关闭连接")
+                    Log.w(TAG, "媒体帧头魔数不匹配，断开流")
                     break
                 }
                 val streamType = hdr[4].toInt() and 0xFF
                 val flags = hdr[5].toInt() and 0xFF
-                val bb = ByteBuffer.wrap(hdr, 8, 12)
-                val ptsUs = bb.long
-                val payloadLen = bb.int
-                if (payloadLen <= 0 || payloadLen > MAX_MEDIA_PAYLOAD) {
-                    Log.w(TAG, "媒体帧长度越界: $payloadLen")
+                hdrBuf.position(8)
+                val ptsUs = hdrBuf.long
+                val payloadLen = hdrBuf.int
+                if (payloadLen <= 0 || payloadLen > MAX_FRAME_BYTES) {
+                    Log.w(TAG, "媒体帧体积异常: $payloadLen")
                     break
                 }
-                val payload = ByteArray(payloadLen)
-                input.readFully(payload)
 
-                if (!activeAuthed) continue
+                if (activeMediaSocket !== socket || !boundSession.authed.get()) {
+                    break
+                }
+
                 when (streamType) {
-                    1 -> listener.onVideoFrame(
-                        payload,
-                        ptsUs,
-                        isKeyframe = (flags and 0x01) != 0,
-                        isConfig = (flags and 0x02) != 0
-                    )
-                    2 -> listener.onAudioFrame(payload, ptsUs)
+                    1, 3 -> {
+                        val buf = videoDecoder.borrowBuffer(payloadLen)
+                        input.readFully(buf, 0, payloadLen)
+                        val isKeyframe = (flags and 0x01) != 0
+                        val isConfig = (flags and 0x02) != 0
+                        listener.onVideoFrame(
+                            buf,
+                            payloadLen,
+                            ptsUs,
+                            isKeyframe,
+                            isConfig,
+                            isHevc = (streamType == 3),
+                            pooled = true
+                        )
+                    }
+                    2, 4 -> {
+                        if (audioScratch.size < payloadLen) {
+                            audioScratch = ByteArray(payloadLen)
+                        }
+                        input.readFully(audioScratch, 0, payloadLen)
+                        listener.onAudioFrame(audioScratch, payloadLen, ptsUs, isLpcm = (streamType == 4))
+                    }
+                    else -> {
+                        var rem = payloadLen
+                        while (rem > 0) {
+                            val skipped = input.skipBytes(rem)
+                            if (skipped <= 0) return
+                            rem -= skipped
+                        }
+                    }
                 }
             }
-        } catch (e: Exception) {
-            Log.i(TAG, "媒体连接结束: ${e.message}")
+        } catch (_: Exception) {
         } finally {
+            runCatching { socket.close() }
             if (activeMediaSocket === socket) {
                 activeMediaSocket = null
             }
-            runCatching { socket.close() }
         }
     }
 
     private fun readJsonFrame(input: DataInputStream): JSONObject? {
-        return try {
-            val len = input.readInt()
-            if (len <= 0 || len > MAX_CTRL_PAYLOAD) return null
-            val bytes = ByteArray(len)
-            input.readFully(bytes)
-            JSONObject(String(bytes, Charsets.UTF_8))
-        } catch (e: java.net.SocketTimeoutException) {
-            throw e
-        } catch (_: Exception) {
-            null
+        val len = try {
+            input.readInt()
+        } catch (_: java.io.EOFException) {
+            return null
         }
+        if (len <= 0 || len > 65_536) return null
+        val buf = ByteArray(len)
+        input.readFully(buf)
+        return JSONObject(String(buf, Charsets.UTF_8))
     }
 
-    private fun sendJson(output: DataOutputStream, json: JSONObject) {
-        val bytes = json.toString().toByteArray(Charsets.UTF_8)
+    private fun sendJson(output: DataOutputStream, obj: JSONObject) {
+        val bytes = obj.toString().toByteArray(Charsets.UTF_8)
         synchronized(sendLock) {
             output.writeInt(bytes.size)
             output.write(bytes)
@@ -468,8 +599,6 @@ class StreamServer(
         private const val TAG = "HeyoSyncServer"
         const val CONTROL_PORT = 19840
         const val MEDIA_PORT = 19841
-        private const val FRAME_HEADER_LEN = 20
-        private const val MAX_CTRL_PAYLOAD = 64 * 1024
-        private const val MAX_MEDIA_PAYLOAD = 4 * 1024 * 1024
+        private const val MAX_FRAME_BYTES = 4 * 1024 * 1024
     }
 }

@@ -66,6 +66,7 @@ export function CinemaView({
   const [pos, setPos] = useState<DlnaPositionInfo>(INITIAL_POS);
   const [seekingVal, setSeekingVal] = useState<number | null>(null);
   const [volVal, setVolVal] = useState<number>(50);
+  const volDraggingRef = useRef(false);
   const [customSub, setCustomSub] = useState<string | null>(null);
   const [controlling, setControlling] = useState(false);
   const [preferredMode, setPreferredMode] = useState<MediaTranscodeMode>('direct');
@@ -115,7 +116,7 @@ export function CinemaView({
         const info = await api.getMediaPosition();
         if (!alive) return;
         setPos(info);
-        if (info.volume !== null) setVolVal(info.volume);
+        if (info.volume !== null && !volDraggingRef.current) setVolVal(info.volume);
       } catch {
         // 电视短暂繁忙时忽略单次轮询失败
       }
@@ -130,17 +131,19 @@ export function CinemaView({
 
   const handlePickVideo = async () => {
     if (!isTauriRuntime()) {
-      onToast('请在桌面端应用内选择本地视频文件', true);
+      onToast(bi('请在桌面端应用内选择本地视频文件', 'Please pick a local movie file inside the desktop app'), true);
       return;
     }
     try {
       const picked = await open({
-        title: '选择要直推到电视的本地视频',
+        title: bi('选择要直推到电视的本地视频', 'Select Local Movie to Push to TV'),
         multiple: false,
-        filters: [{ name: '视频文件', extensions: VIDEO_EXTS }],
+        filters: [{ name: bi('视频文件', 'Video Files'), extensions: VIDEO_EXTS }],
       });
       if (typeof picked === 'string' && picked.length > 0) {
-        await onPushFile(picked, customSub, null, preferredMode, 0, 0);
+        const subToUse = customSub;
+        setCustomSub(null);
+        await onPushFile(picked, subToUse, null, preferredMode, 0, 0);
       }
     } catch (err) {
       onToast(bi(`打开文件选择器失败：${String(err)}`, `Failed to open file picker: ${String(err)}`), true);
@@ -148,6 +151,11 @@ export function CinemaView({
   };
 
   const handlePickSubtitle = async () => {
+    if (customSub) {
+      setCustomSub(null);
+      onToast(bi('已清除手动指定的外挂字幕，恢复自动匹配同名文件', 'Cleared manual subtitle; restored auto-matching'));
+      return;
+    }
     if (!isTauriRuntime()) return;
     try {
       const picked = await open({
@@ -243,7 +251,22 @@ export function CinemaView({
   const tvOutdated =
     activeMedia?.tvVersionCode !== undefined &&
     activeMedia?.tvVersionCode !== null &&
-    activeMedia.tvVersionCode < 6;
+    activeMedia.tvVersionCode < 8;
+
+  const commitSeek = () => {
+    if (seekingVal !== null) {
+      const target = seekingVal;
+      setSeekingVal(null);
+      void runControl('seek', target);
+    }
+  };
+
+  const commitVolume = () => {
+    if (volDraggingRef.current) {
+      volDraggingRef.current = false;
+      void runControl('volume', volVal);
+    }
+  };
 
   const showCompatHintBanner =
     activeMedia &&
@@ -265,13 +288,17 @@ export function CinemaView({
             <button
               type="button"
               className="mode-kicker"
-              onClick={handlePickSubtitle}
-              data-tip={bi(
-                '默认自动匹配视频同目录同名 .srt/.ass/.vtt；也可手动指定字幕文件',
-                'Auto-matches .srt/.ass/.vtt in the same folder, or pick manually',
-              )}
+              onClick={() => void handlePickSubtitle()}
+              data-tip={
+                customSub
+                  ? bi('点击清除已附挂的外挂字幕', 'Click to clear attached external subtitle')
+                  : bi(
+                      '默认自动匹配视频同目录同名 .srt/.ass/.vtt；也可手动指定字幕文件',
+                      'Auto-matches .srt/.ass/.vtt in the same folder, or pick manually',
+                    )
+              }
             >
-              {customSub ? bi('已附挂字幕 ✓', 'Subtitle ✓') : bi('+ 字幕', '+ Subtitle')}
+              {customSub ? bi('已附挂字幕 ✕', 'Subtitle ✕') : bi('+ 字幕', '+ Subtitle')}
             </button>
           )}
           <div
@@ -362,8 +389,8 @@ export function CinemaView({
               <div className="cinema-hint-bar">
                 <span className="cinema-hint-text">
                   {bi(
-                    '当前电视端为旧版，建议一键升级至 v0.1.5（支持多语言自动跟随与 4K 超清优化）',
-                    'Outdated TV app detected — upgrade to v0.1.5 for language sync & 4K optimizations',
+                    '当前电视端为旧版，建议一键升级至 v0.1.7（解锁硬件 HEVC 4K60、无损 LPCM 锁相与 4K 优化）',
+                    'Outdated TV app detected — upgrade to v0.1.7 for HW HEVC 4K60, lossless LPCM & 4K optimizations',
                   )}
                 </span>
                 <button type="button" className="diag-mini-btn" onClick={onOpenAdb}>
@@ -384,7 +411,9 @@ export function CinemaView({
                     disabled={pushing}
                     onClick={() =>
                       void handleSwitchMode(
-                        pos.playerError?.includes('音轨') ? 'audio-compat' : (activeMedia.recommendMode ?? 'compat-1080p'),
+                        /音轨|audio/i.test(pos.playerError ?? '')
+                          ? 'audio-compat'
+                          : (activeMedia.recommendMode ?? 'compat-1080p'),
                       )
                     }
                   >
@@ -402,18 +431,11 @@ export function CinemaView({
                 max={maxSec}
                 value={Math.min(displaySec, maxSec)}
                 onChange={(e) => setSeekingVal(Number(e.target.value))}
-                onMouseUp={() => {
-                  if (seekingVal !== null) {
-                    const target = seekingVal;
-                    setSeekingVal(null);
-                    void runControl('seek', target);
-                  }
-                }}
-                onTouchEnd={() => {
-                  if (seekingVal !== null) {
-                    const target = seekingVal;
-                    setSeekingVal(null);
-                    void runControl('seek', target);
+                onPointerUp={commitSeek}
+                onPointerCancel={commitSeek}
+                onKeyUp={(e) => {
+                  if (e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End') {
+                    commitSeek();
                   }
                 }}
                 aria-label={bi('播放进度', 'Playback progress')}
@@ -485,9 +507,20 @@ export function CinemaView({
                     min={0}
                     max={100}
                     value={volVal}
-                    onChange={(e) => setVolVal(Number(e.target.value))}
-                    onMouseUp={() => void runControl('volume', volVal)}
-                    onTouchEnd={() => void runControl('volume', volVal)}
+                    onPointerDown={() => {
+                      volDraggingRef.current = true;
+                    }}
+                    onChange={(e) => {
+                      volDraggingRef.current = true;
+                      setVolVal(Number(e.target.value));
+                    }}
+                    onPointerUp={commitVolume}
+                    onPointerCancel={commitVolume}
+                    onKeyUp={(e) => {
+                      if (e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End') {
+                        commitVolume();
+                      }
+                    }}
                     aria-label={bi('电视音量', 'TV Volume')}
                   />
                   <span className="num" style={{ minWidth: 24, textAlign: 'right' }}>

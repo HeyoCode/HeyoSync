@@ -31,8 +31,18 @@ export function WebView({
   const { bi } = useI18n();
   const rootRef = useRef<HTMLElement>(null);
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
 
   const webUrlDisplay = liveSession?.webUrl ?? '';
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!rootRef.current) return;
@@ -53,7 +63,11 @@ export function WebView({
       await navigator.clipboard.writeText(webUrlDisplay);
       setCopied(true);
       onToast(bi('已复制局域网免装观看地址', 'Copied LAN Web Cast URL'));
-      window.setTimeout(() => setCopied(false), 1500);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1500);
     } catch {
       onToast(bi('复制失败，请手动选中地址复制', 'Copy failed, please copy manually'), true);
     }

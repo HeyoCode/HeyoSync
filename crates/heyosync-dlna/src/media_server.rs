@@ -4,7 +4,9 @@
 //! - 实现 Drop 自动停服释放端口并强杀任何残留 FFmpeg 子进程（根治旧端口占用与僵尸进程）
 
 use crate::didl::{guess_subtitle_mime, guess_video_mime};
-use crate::transcode::{start_gated_transcode_stream, MediaTranscodeMode};
+use crate::transcode::{
+    start_gated_transcode_stream, MediaProbeInfo, MediaTranscodeMode, TranscodeMediaMeta,
+};
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -22,9 +24,9 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use tokio::fs::File;
+use tokio::fs::OpenOptions;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Child;
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::io::ReaderStream;
@@ -32,6 +34,37 @@ use uuid::Uuid;
 
 const FILE_STREAM_CHUNK_BYTES: usize = 512 * 1024; // 512 KB 顺序大块读，大幅降低 60GB+ 文件跨线程调度开销
 const TRANSCODE_CHUNK_BYTES: usize = 32 * 1024; // 32 KB 低延迟实时转码流块，减少管道滞留
+const MEDIA_TCP_SEND_BUF_BYTES: usize = 4 * 1024 * 1024; // 4 MB TCP 发送缓冲窗口，支撑千兆/Wi-Fi6 高 BDP 60GB 原盘突发直推
+#[cfg(windows)]
+const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000; // 唤醒 Windows NTFS 内核激进顺序预读
+
+/// 为每个接入的媒体 HTTP 连接自动开启 TCP_NODELAY 与 4 MB 大发送窗口
+struct TunedTcpListener(TcpListener);
+
+impl axum::serve::Listener for TunedTcpListener {
+    type Io = TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.0.accept().await {
+                Ok((stream, addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    let sock_ref = socket2::SockRef::from(&stream);
+                    let _ = sock_ref.set_send_buffer_size(MEDIA_TCP_SEND_BUF_BYTES);
+                    return (stream, addr);
+                }
+                Err(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> tokio::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
 
 #[derive(Debug, Clone)]
 struct HostedEntry {
@@ -40,7 +73,7 @@ struct HostedEntry {
     mime: &'static str,
     size_bytes: u64,
     caption_url: Option<String>,
-    src_dims: Option<(u32, u32)>,
+    transcode_meta: TranscodeMediaMeta,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -58,6 +91,7 @@ struct ServerState {
     request_count: Arc<AtomicU64>,
     ffmpeg_gen: Arc<AtomicU64>,
     active_ffmpeg: Arc<Mutex<Option<(u64, Child)>>>,
+    active_encoder_label: Arc<std::sync::RwLock<Option<String>>>,
 }
 
 impl ServerState {
@@ -90,11 +124,16 @@ pub struct MediaHttpServer {
 
 impl Drop for MediaHttpServer {
     fn drop(&mut self) {
-        // 立即中止监听协程释放 TCP 端口，并异步清理任何在跑的转码子进程
+        // 立即中止监听协程释放 TCP 端口，并异步清理等待任何在跑的转码子进程释放 NVENC 会话槽
         self.task.abort();
         if let Ok(mut guard) = self.state.active_ffmpeg.try_lock() {
             if let Some((_, mut child)) = guard.take() {
                 let _ = child.start_kill();
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        let _ = child.wait().await;
+                    });
+                }
             }
         } else if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let ff = self.state.active_ffmpeg.clone();
@@ -125,7 +164,7 @@ impl MediaHttpServer {
         let actual_port = listener.local_addr()?.port();
 
         let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
+            let _ = axum::serve(TunedTcpListener(listener), router).await;
         });
 
         Ok(Self {
@@ -153,10 +192,31 @@ impl MediaHttpServer {
         }
     }
 
-    /// 在 ffprobe 完成后记录视频源分辨率，供全 GPU `scale_cuda` 精确计算等比缩放宽高
+    /// 在 ffprobe 完成后记录视频源分辨率、HDR PQ/HLG 属性与各音轨声道数，供色调映射、全 GPU 缩放与 5.1/7.1 中置人声增强使用
+    pub async fn set_video_probe_meta(&self, video_token: &str, probe: &MediaProbeInfo) {
+        if let Some(entry) = self.state.files.write().await.get_mut(video_token) {
+            entry.transcode_meta = TranscodeMediaMeta {
+                src_dims: probe.width.zip(probe.height),
+                is_hdr_pq_hlg: probe.is_hdr_pq_hlg,
+                is_hlg: probe.is_hlg,
+                audio_track_channels: probe.audio_tracks.iter().map(|t| t.channels).collect(),
+            };
+        }
+    }
+
+    /// 返回首包门控实际命中的转码后端名称（若发生降级自动反映真实后端）
+    pub fn active_encoder_label(&self) -> Option<String> {
+        self.state
+            .active_encoder_label
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// 兼容旧接口：仅设置源分辨率
     pub async fn set_video_dims(&self, video_token: &str, dims: Option<(u32, u32)>) {
         if let Some(entry) = self.state.files.write().await.get_mut(video_token) {
-            entry.src_dims = dims;
+            entry.transcode_meta.src_dims = dims;
         }
     }
 
@@ -187,8 +247,8 @@ impl MediaHttpServer {
         video_path: &Path,
         subtitle_path: Option<&Path>,
     ) -> std::io::Result<HostedMediaHandle> {
-        let canonical = std::fs::canonicalize(video_path)?;
-        let meta = std::fs::metadata(&canonical)?;
+        let canonical = tokio::fs::canonicalize(video_path).await?;
+        let meta = tokio::fs::metadata(&canonical).await?;
         if !meta.is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -219,8 +279,8 @@ impl MediaHttpServer {
         let mut sub_ext_out = None;
 
         if let Some(sp) = auto_sub {
-            if let Ok(sub_canon) = std::fs::canonicalize(&sp) {
-                if let Ok(sub_meta) = std::fs::metadata(&sub_canon) {
+            if let Ok(sub_canon) = tokio::fs::canonicalize(&sp).await {
+                if let Ok(sub_meta) = tokio::fs::metadata(&sub_canon).await {
                     if sub_meta.is_file() {
                         let (sub_mime, sub_ext) = guess_subtitle_mime(&sub_canon);
                         let tok = Uuid::new_v4().simple().to_string();
@@ -237,7 +297,7 @@ impl MediaHttpServer {
                                 mime: sub_mime,
                                 size_bytes: sub_meta.len(),
                                 caption_url: None,
-                                src_dims: None,
+                                transcode_meta: TranscodeMediaMeta::default(),
                             },
                         );
                         sub_token = Some(tok);
@@ -263,7 +323,7 @@ impl MediaHttpServer {
                 mime,
                 size_bytes: meta.len(),
                 caption_url: sub_url.clone(),
-                src_dims: None,
+                transcode_meta: TranscodeMediaMeta::default(),
             },
         );
 
@@ -343,12 +403,14 @@ fn parse_byte_range(header_val: &str, total: u64) -> Option<(u64, u64)> {
     Some((start, end))
 }
 
+type ActiveFfmpegSlot = Arc<Mutex<Option<(u64, Child)>>>;
+
 /// 轻量出站字节统计包装流（并在 Drop 时自动归还活跃连接计数，按代际精确回收对应转码子进程防误杀新流）
 struct TrackedStream<S> {
     inner: S,
     bytes_sent: Arc<AtomicU64>,
     active_streams: Arc<AtomicUsize>,
-    kill_ffmpeg_on_drop: Option<(u64, Arc<Mutex<Option<(u64, Child)>>>)>,
+    kill_ffmpeg_on_drop: Option<(u64, ActiveFfmpegSlot)>,
 }
 
 impl<S> TrackedStream<S> {
@@ -371,6 +433,11 @@ impl<S> Drop for TrackedStream<S> {
                 if guard.as_ref().is_some_and(|(cur, _)| *cur == my_gen) {
                     if let Some((_, mut child)) = guard.take() {
                         let _ = child.start_kill();
+                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                            rt.spawn(async move {
+                                let _ = child.wait().await;
+                            });
+                        }
                     }
                 }
                 true
@@ -483,7 +550,11 @@ async fn serve_media(
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
 
-    let Ok(mut file) = File::open(&entry.canonical_path).await else {
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(windows)]
+    open_opts.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
+    let Ok(mut file) = open_opts.open(&entry.canonical_path).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if start > 0 && file.seek(SeekFrom::Start(start)).await.is_err() {
@@ -520,7 +591,7 @@ async fn serve_transcode(
         return StatusCode::NOT_FOUND.into_response();
     };
 
-    let mut resp_builder = Response::builder()
+    let resp_builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "video/mp2t")
         .header(header::CACHE_CONTROL, "no-store")
@@ -530,10 +601,6 @@ async fn serve_transcode(
             "DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01700000000000000000000000000000",
         );
 
-    if let Some(cap) = &entry.caption_url {
-        resp_builder = resp_builder.header("CaptionInfo.sec", cap.as_str());
-    }
-
     if method == Method::HEAD {
         return resp_builder
             .body(Body::empty())
@@ -541,6 +608,7 @@ async fn serve_transcode(
     }
 
     state.request_count.fetch_add(1, Ordering::Relaxed);
+    let my_gen = state.ffmpeg_gen.fetch_add(1, Ordering::SeqCst) + 1;
     state.kill_active_ffmpeg().await;
 
     let mode = query
@@ -551,12 +619,12 @@ async fn serve_transcode(
     let start_sec = query.start.unwrap_or(0);
     let audio_idx = query.audio.unwrap_or(0);
 
-    let (child, stdout, first_chunk, _label) = match start_gated_transcode_stream(
+    let (mut child, stdout, first_chunk, actual_label) = match start_gated_transcode_stream(
         &entry.canonical_path,
         mode,
         start_sec,
         audio_idx,
-        entry.src_dims,
+        &entry.transcode_meta,
     )
     .await
     {
@@ -565,9 +633,25 @@ async fn serve_transcode(
             return (StatusCode::SERVICE_UNAVAILABLE, err).into_response();
         }
     };
+    if let Ok(mut lbl) = state.active_encoder_label.write() {
+        *lbl = Some(actual_label);
+    }
 
-    let my_gen = state.ffmpeg_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    *state.active_ffmpeg.lock().await = Some((my_gen, child));
+    {
+        let mut active_guard = state.active_ffmpeg.lock().await;
+        if state.ffmpeg_gen.load(Ordering::SeqCst) != my_gen {
+            // 门控等待期间已有更新一代的转码请求到达：立即销毁当前过期子进程防泄漏或抢占 NVENC
+            drop(active_guard);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return (StatusCode::CONFLICT, "转码流已被新请求取代").into_response();
+        }
+        if let Some((_, mut prev)) = active_guard.take() {
+            let _ = prev.kill().await;
+            let _ = prev.wait().await;
+        }
+        *active_guard = Some((my_gen, child));
+    }
 
     let head_stream = stream::once(std::future::ready(Ok::<Bytes, std::io::Error>(first_chunk)));
     let tail_stream = ReaderStream::with_capacity(stdout, TRANSCODE_CHUNK_BYTES);

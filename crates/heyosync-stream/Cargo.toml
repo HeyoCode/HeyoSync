@@ -7,12 +7,13 @@ license.workspace = true
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
+bytes.workspace = true
 futures-util = "0.3"
 heyosync-codec = { path = "../heyosync-codec" }
 heyosync-core = { path = "../heyosync-core" }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 serde_json.workspace = true
+socket2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tracing.workspace = true
 uuid.workspace = true

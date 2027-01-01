@@ -13,7 +13,8 @@ pub const FLAG_DISCONTINUITY: u8 = 0x04;
 pub enum StreamType {
     H264AnnexB = 1,
     AacAdts = 2,
-    HevcReserved = 3,
+    HevcAnnexB = 3,
+    PcmS16Le = 4,
 }
 
 impl TryFrom<u8> for StreamType {
@@ -23,7 +24,8 @@ impl TryFrom<u8> for StreamType {
         match v {
             1 => Ok(Self::H264AnnexB),
             2 => Ok(Self::AacAdts),
-            3 => Ok(Self::HevcReserved),
+            3 => Ok(Self::HevcAnnexB),
+            4 => Ok(Self::PcmS16Le),
             _ => Err(()),
         }
     }
@@ -58,8 +60,8 @@ impl MediaFrameHeader {
         let flags = buf[5];
         let pts_us = u64::from_be_bytes(buf[8..16].try_into().unwrap());
         let payload_len = u32::from_be_bytes(buf[16..20].try_into().unwrap());
-        if payload_len > MAX_FRAME_PAYLOAD {
-            return Err("媒体帧负载超出 4MB 上限");
+        if payload_len == 0 || payload_len > MAX_FRAME_PAYLOAD {
+            return Err("媒体帧负载为空或超出 4MB 上限");
         }
         Ok(Self {
             stream_type,
@@ -89,13 +91,21 @@ mod tests {
     }
 
     #[test]
-    fn reject_oversized_frame() {
-        let h = MediaFrameHeader {
+    fn reject_oversized_and_empty_frame() {
+        let oversized = MediaFrameHeader {
             stream_type: StreamType::H264AnnexB,
             flags: 0,
             pts_us: 0,
             payload_len: MAX_FRAME_PAYLOAD + 1,
         };
-        assert!(MediaFrameHeader::decode(&h.encode()).is_err());
+        assert!(MediaFrameHeader::decode(&oversized.encode()).is_err());
+
+        let empty = MediaFrameHeader {
+            stream_type: StreamType::HevcAnnexB,
+            flags: 0,
+            pts_us: 0,
+            payload_len: 0,
+        };
+        assert!(MediaFrameHeader::decode(&empty.encode()).is_err());
     }
 }
