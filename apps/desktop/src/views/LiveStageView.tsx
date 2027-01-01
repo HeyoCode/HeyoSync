@@ -123,8 +123,8 @@ export function LiveStageView({
         <div className="cinema-hint-bar">
           <span className="cinema-hint-text">
             {bi(
-              '建议一键升级电视端至 v0.1.7，解锁硬件 HEVC 4K60 省流、48kHz 无损 LPCM 与唇音锁相',
-              'Upgrade HeyoSync TV to v0.1.7 for HW HEVC 4K60, lossless 48kHz LPCM & A/V sync lock',
+              '建议一键升级电视端至 v0.1.8，解锁硬件 HEVC 4K60 省流、48kHz 无损 LPCM 与唇音锁相',
+              'Upgrade HeyoSync TV to v0.1.8 for HW HEVC 4K60, lossless 48kHz LPCM & A/V sync lock',
             )}
           </span>
           <button type="button" className="diag-mini-btn" onClick={onOpenAdb}>

@@ -17,6 +17,10 @@ import {
 interface CinemaViewProps {
   selectedDevice: TvDevice | null;
   activeMedia: MediaSessionDto | null;
+  preferredMode: MediaTranscodeMode;
+  onPreferredModeChange: (mode: MediaTranscodeMode) => void;
+  customSub: string | null;
+  onCustomSubChange: (path: string | null) => void;
   dragHover: boolean;
   pushing: boolean;
   onBack: () => void;
@@ -27,7 +31,7 @@ interface CinemaViewProps {
     transcodeMode?: MediaTranscodeMode,
     startSec?: number,
     audioIndex?: number,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   onStopMedia: () => Promise<void>;
   onOpenAdb: () => void;
   onToast: (msg: string, isErr?: boolean) => void;
@@ -35,6 +39,7 @@ interface CinemaViewProps {
 
 const VIDEO_EXTS = ['mp4', 'mkv', 'mov', 'avi', 'ts', 'm2ts', 'webm', 'flv', 'wmv', 'm4v'];
 const SUB_EXTS = ['srt', 'ass', 'ssa', 'vtt'];
+const SPEEDS = [1, 1.25, 1.5, 2, 0.75];
 
 const INITIAL_POS: DlnaPositionInfo = {
   relTimeSec: 0,
@@ -46,13 +51,17 @@ const INITIAL_POS: DlnaPositionInfo = {
   speedMbs: 0,
   totalSentBytes: 0,
   activeStreams: 0,
-  transcodeMode: 'direct',
+  transcodeMode: 'auto',
   selectedAudioIndex: 0,
 };
 
 export function CinemaView({
   selectedDevice,
   activeMedia,
+  preferredMode,
+  onPreferredModeChange,
+  customSub,
+  onCustomSubChange,
   dragHover,
   pushing,
   onBack,
@@ -67,13 +76,15 @@ export function CinemaView({
   const [seekingVal, setSeekingVal] = useState<number | null>(null);
   const [volVal, setVolVal] = useState<number>(50);
   const volDraggingRef = useRef(false);
-  const [customSub, setCustomSub] = useState<string | null>(null);
   const [controlling, setControlling] = useState(false);
-  const [preferredMode, setPreferredMode] = useState<MediaTranscodeMode>('direct');
   const [ffmpegCaps, setFfmpegCaps] = useState<FfmpegCapabilities | null>(null);
   const [audioIdx, setAudioIdx] = useState(0);
+  const [subIdx, setSubIdx] = useState<number>(-1);
+  const [speedIdx, setSpeedIdx] = useState<number>(0);
+  const [resumeDismissed, setResumeDismissed] = useState(false);
+  const subSyncedRef = useRef(false);
+  const subHoldUntilRef = useRef(0);
 
-  // 入场轻动效（不隐藏 opacity 防重渲染闪屏）
   useEffect(() => {
     if (!rootRef.current) return;
     if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
@@ -88,7 +99,6 @@ export function CinemaView({
     return () => ctx.revert();
   }, []);
 
-  // 探测本机 FFmpeg / NVENC 兼容转码能力
   useEffect(() => {
     if (!isTauriRuntime()) return;
     api
@@ -97,17 +107,23 @@ export function CinemaView({
       .catch(() => {});
   }, []);
 
-  // 同步当前活跃影片的模式与音轨索引
   useEffect(() => {
     if (activeMedia) {
-      setPreferredMode(activeMedia.transcodeMode);
+      // 回显实际生效模式（避免电视不支持 4K 降级 1080p 后按钮仍谎报 4K 压码）
+      const syncedMode =
+        activeMedia.requestedMode === 'auto' ? 'auto' : activeMedia.transcodeMode;
+      onPreferredModeChange(syncedMode);
       setAudioIdx(activeMedia.selectedAudioIndex);
+      setSubIdx((activeMedia.subtitleTracks?.length ?? 0) > 0 ? 0 : -1);
+      setSpeedIdx(0);
+      setResumeDismissed(false);
+      subSyncedRef.current = false;
+      subHoldUntilRef.current = 0;
     } else {
       setPos(INITIAL_POS);
     }
-  }, [activeMedia]);
+  }, [activeMedia, onPreferredModeChange]);
 
-  // 正在推送播放时，每秒轮询电视端真实播放态、缓冲进度、拉流速度与报错原因
   useEffect(() => {
     if (!activeMedia || !isTauriRuntime()) return;
     let alive = true;
@@ -117,8 +133,21 @@ export function CinemaView({
         if (!alive) return;
         setPos(info);
         if (info.volume !== null && !volDraggingRef.current) setVolVal(info.volume);
+        // 2.2s 手动切换保护窗内跳过旧遥测覆写；窗外无条件同步电视真实选中态（完整接受 -1 关闭字幕！）
+        if (
+          info.tvSubTracks &&
+          info.tvSubTracks.length > 0 &&
+          Date.now() >= subHoldUntilRef.current
+        ) {
+          const selPos = info.tvSubTracks.findIndex((t) => t.selected);
+          const ready = !info.transportState.toUpperCase().includes('BUFFER');
+          if (subSyncedRef.current || ready || selPos !== -1) {
+            subSyncedRef.current = true;
+            setSubIdx(selPos);
+          }
+        }
       } catch {
-        // 电视短暂繁忙时忽略单次轮询失败
+        // 忽略单次轮询抖动
       }
     };
     void poll();
@@ -136,13 +165,13 @@ export function CinemaView({
     }
     try {
       const picked = await open({
-        title: bi('选择要直推到电视的本地视频', 'Select Local Movie to Push to TV'),
+        title: bi('选择要推送到电视的本地视频', 'Select Local Movie to Push to TV'),
         multiple: false,
         filters: [{ name: bi('视频文件', 'Video Files'), extensions: VIDEO_EXTS }],
       });
       if (typeof picked === 'string' && picked.length > 0) {
         const subToUse = customSub;
-        setCustomSub(null);
+        onCustomSubChange(null);
         await onPushFile(picked, subToUse, null, preferredMode, 0, 0);
       }
     } catch (err) {
@@ -152,8 +181,8 @@ export function CinemaView({
 
   const handlePickSubtitle = async () => {
     if (customSub) {
-      setCustomSub(null);
-      onToast(bi('已清除手动指定的外挂字幕，恢复自动匹配同名文件', 'Cleared manual subtitle; restored auto-matching'));
+      onCustomSubChange(null);
+      onToast(bi('已清除手动字幕，恢复自动匹配同名文件', 'Cleared manual subtitle; restored auto-matching'));
       return;
     }
     if (!isTauriRuntime()) return;
@@ -164,8 +193,8 @@ export function CinemaView({
         filters: [{ name: bi('字幕文件', 'Subtitles'), extensions: SUB_EXTS }],
       });
       if (typeof picked === 'string' && picked.length > 0) {
-        setCustomSub(picked);
-        onToast(bi('已附挂外挂字幕，选片时将随视频推送', 'Subtitle attached for next push'));
+        onCustomSubChange(picked);
+        onToast(bi('已附挂外挂字幕（自动防 GBK 乱码），选片时生效', 'Subtitle attached (auto UTF-8 WebVTT)'));
       }
     } catch (err) {
       onToast(bi(`选择字幕失败：${String(err)}`, `Failed to select subtitle: ${String(err)}`), true);
@@ -173,20 +202,21 @@ export function CinemaView({
   };
 
   const handleSwitchMode = async (nextMode: MediaTranscodeMode) => {
-    if (nextMode !== 'direct' && ffmpegCaps && !ffmpegCaps.available) {
+    if (nextMode !== 'direct' && nextMode !== 'auto' && ffmpegCaps && !ffmpegCaps.available) {
       onToast(
-        bi(
-          '本机未安装 ffmpeg，无法开启兼容转码（请保持原画直推）',
-          'FFmpeg not found on this PC; please keep Direct mode',
-        ),
+        bi('本机未安装 ffmpeg，无法开启兼容转码（请使用自动或原画）', 'FFmpeg not found; use Auto or Direct'),
         true,
       );
       return;
     }
-    setPreferredMode(nextMode);
-    if (activeMedia && activeMedia.transcodeMode !== nextMode && !pushing) {
+    const prevMode = preferredMode;
+    onPreferredModeChange(nextMode);
+    if (activeMedia && !pushing) {
+      const curEffective =
+        activeMedia.requestedMode === 'auto' ? 'auto' : activeMedia.transcodeMode;
+      if (curEffective === nextMode) return;
       const resumeSec = Math.max(0, pos.relTimeSec);
-      await onPushFile(
+      const ok = await onPushFile(
         activeMedia.videoPath,
         activeMedia.subtitlePath,
         null,
@@ -194,23 +224,37 @@ export function CinemaView({
         resumeSec,
         audioIdx,
       );
+      if (!ok) {
+        onPreferredModeChange(prevMode);
+      }
     }
   };
 
   const runControl = async (
-    action: 'play' | 'pause' | 'seek' | 'volume' | 'audio_track',
+    action: 'play' | 'pause' | 'seek' | 'volume' | 'audio_track' | 'sub_track' | 'speed',
     value?: number,
-  ) => {
-    if (controlling) return;
+    textValue?: string,
+  ): Promise<boolean> => {
+    if (controlling) return false;
     setControlling(true);
     try {
-      await api.controlMedia(action, value);
+      await api.controlMedia(action, value, textValue);
       if (action === 'play') setPos((p) => ({ ...p, transportState: 'PLAYING' }));
       if (action === 'pause') setPos((p) => ({ ...p, transportState: 'PAUSED' }));
       if (action === 'seek' && value !== undefined) setPos((p) => ({ ...p, relTimeSec: value }));
-      if (action === 'audio_track' && value !== undefined) setAudioIdx(value);
+      if (action === 'audio_track' && value !== undefined) {
+        setAudioIdx(value);
+        // VodHls / LegacyTs 切音轨会重建电视 ExoPlayer，重置倍速显示为 1x 并等待遥测回传真实字幕态
+        if (activeMedia?.streamProtocol !== 'http-range') {
+          setSpeedIdx(0);
+          subSyncedRef.current = false;
+          subHoldUntilRef.current = 0;
+        }
+      }
+      return true;
     } catch (err) {
       onToast(String(err), true);
+      return false;
     } finally {
       setControlling(false);
     }
@@ -219,9 +263,39 @@ export function CinemaView({
   const handleCycleAudioTrack = async () => {
     if (!activeMedia || activeMedia.audioTracks.length <= 1) return;
     const nextIdx = (audioIdx + 1) % activeMedia.audioTracks.length;
-    await runControl('audio_track', nextIdx);
+    const ok = await runControl('audio_track', nextIdx);
+    if (!ok) return;
     const label = activeMedia.audioTracks[nextIdx]?.label ?? bi(`音轨 ${nextIdx + 1}`, `Track ${nextIdx + 1}`);
     onToast(bi(`已切换音轨：${label}`, `Switched audio track: ${label}`));
+  };
+
+  const subtitleTracks =
+    pos.tvSubTracks && pos.tvSubTracks.length > 0
+      ? pos.tvSubTracks
+      : (activeMedia?.subtitleTracks ?? []);
+  const handleCycleSubtitle = async () => {
+    if (!activeMedia || subtitleTracks.length === 0) return;
+    const nextPos = subIdx === -1 ? 0 : subIdx + 1 >= subtitleTracks.length ? -1 : subIdx + 1;
+    const targetTrack = nextPos >= 0 ? subtitleTracks[nextPos] : null;
+    const ok = await runControl('sub_track', undefined, String(targetTrack ? targetTrack.index : -1));
+    if (!ok) return;
+    subSyncedRef.current = true;
+    subHoldUntilRef.current = Date.now() + 2200;
+    setSubIdx(nextPos);
+    onToast(
+      targetTrack
+        ? bi(`已切换字幕：${targetTrack.label}`, `Subtitle: ${targetTrack.label}`)
+        : bi('已关闭字幕', 'Subtitles off'),
+    );
+  };
+
+  const handleCycleSpeed = async () => {
+    const next = (speedIdx + 1) % SPEEDS.length;
+    const spd = SPEEDS[next];
+    const ok = await runControl('speed', undefined, String(spd));
+    if (!ok) return;
+    setSpeedIdx(next);
+    onToast(bi(`播放倍速：${spd}x`, `Playback speed: ${spd}x`));
   };
 
   const upperState = pos.transportState.toUpperCase();
@@ -238,6 +312,7 @@ export function CinemaView({
   const canTranscode = ffmpegCaps ? ffmpegCaps.available : true;
 
   const currentTrack = activeMedia?.audioTracks[audioIdx] ?? null;
+  const currentSub = subIdx >= 0 ? subtitleTracks[subIdx] ?? null : null;
   const stateChipText = isErr
     ? bi('播放受阻', 'Playback Error')
     : isBuffering
@@ -251,7 +326,7 @@ export function CinemaView({
   const tvOutdated =
     activeMedia?.tvVersionCode !== undefined &&
     activeMedia?.tvVersionCode !== null &&
-    activeMedia.tvVersionCode < 8;
+    activeMedia.tvVersionCode < 9;
 
   const commitSeek = () => {
     if (seekingVal !== null) {
@@ -268,10 +343,44 @@ export function CinemaView({
     }
   };
 
-  const showCompatHintBanner =
+  const showResumeBanner =
+    Boolean(activeMedia?.resumeSec) && !resumeDismissed && pos.relTimeSec < 15 && !isErr;
+
+  // 所有模式遇电视 playerError 均展示报错与降级入口（不再只限于 direct）；原画模式下若建议兼容则显示提示
+  const showErrorBanner = Boolean(activeMedia && pos.playerError);
+  const showCompatRecommend = Boolean(
     activeMedia &&
-    activeMedia.transcodeMode === 'direct' &&
-    (Boolean(pos.playerError) || (activeMedia.recommendCompat && (isBuffering || pos.relTimeSec === 0)));
+      !pos.playerError &&
+      activeMedia.transcodeMode === 'direct' &&
+      activeMedia.recommendCompat &&
+      (isBuffering || pos.relTimeSec === 0),
+  );
+  // 单槽位互斥横幅优先级（彻底杜绝 800×468 / 680×420 小窗多横幅把播控栏挤出视口裁切）
+  const activeBanner: 'error' | 'resume' | 'outdated' | 'compat' | null = showErrorBanner
+    ? 'error'
+    : showResumeBanner
+      ? 'resume'
+      : tvOutdated
+        ? 'outdated'
+        : showCompatRecommend
+          ? 'compat'
+          : null;
+
+  const tvCannot4k = Boolean(
+    tvOutdated ||
+      (activeMedia &&
+        activeMedia.requestedMode === 'compat-4k' &&
+        activeMedia.transcodeMode === 'compat-1080p'),
+  );
+  const compatBtnMode: MediaTranscodeMode =
+    ffmpegCaps?.hevcEncoder && selectedDevice?.appOnline && !tvCannot4k
+      ? 'compat-4k'
+      : 'compat-1080p';
+  const compatActive = preferredMode === 'compat-4k' || preferredMode === 'compat-1080p';
+  const activeCompatEffective =
+    activeMedia?.transcodeMode === 'compat-4k' || activeMedia?.transcodeMode === 'compat-1080p'
+      ? activeMedia.transcodeMode
+      : preferredMode;
 
   return (
     <section className="substage" ref={rootRef}>
@@ -291,62 +400,65 @@ export function CinemaView({
               onClick={() => void handlePickSubtitle()}
               data-tip={
                 customSub
-                  ? bi('点击清除已附挂的外挂字幕', 'Click to clear attached external subtitle')
-                  : bi(
-                      '默认自动匹配视频同目录同名 .srt/.ass/.vtt；也可手动指定字幕文件',
-                      'Auto-matches .srt/.ass/.vtt in the same folder, or pick manually',
-                    )
+                  ? bi('点击清除手动字幕', 'Clear manual subtitle')
+                  : bi('自动匹配同名 .srt/.ass/.vtt 并防 GBK 乱码；也可手动指定', 'Auto-matches .srt/.ass/.vtt (UTF-8/GBK safe)')
               }
             >
               {customSub ? bi('已附挂字幕 ✕', 'Subtitle ✕') : bi('+ 字幕', '+ Subtitle')}
             </button>
           )}
-          <div
-            className="dock"
-            data-tip={
-              ffmpegCaps?.available
-                ? bi(
-                    `已就绪本机 FFmpeg（${ffmpegCaps.isHardware ? ffmpegCaps.videoEncoder + ' 硬编' : '软编'}）：60GB 原盘或老电视黑屏可秒切兼容转码`,
-                    `Local FFmpeg ready (${ffmpegCaps.isHardware ? ffmpegCaps.videoEncoder + ' HW' : 'SW'}): switch to Compatible Transcode for large remuxes`,
-                  )
-                : bi('本机未检测到 ffmpeg，当前仅支持原画直推', 'FFmpeg not found; direct push only')
-            }
-          >
+          <div className="dock">
+            <button
+              type="button"
+              className={`dock-btn${preferredMode === 'auto' ? ' active' : ''}`}
+              disabled={pushing}
+              onClick={() => void handleSwitchMode('auto')}
+              data-tip={bi(
+                '推荐：结合电视硬解画像自动择优（原画直推 / 无损视频+转音频 / 4K HEVC / 1080p fMP4 HLS）',
+                'Recommended: auto-picks Direct Play, Lossless Video+Audio, 4K HEVC or 1080p fMP4 HLS',
+              )}
+            >
+              {bi('智能自动', 'Auto')}
+            </button>
             <button
               type="button"
               className={`dock-btn${preferredMode === 'direct' ? ' active' : ''}`}
               disabled={pushing}
               onClick={() => void handleSwitchMode('direct')}
-              data-tip={bi(
-                '零转码原画直推（512KB 高速流式直出，零 CPU/GPU 占用）',
-                'Zero-transcode direct push (original quality, zero CPU/GPU load)',
-              )}
+              data-tip={bi('强制零转码原画直推（0 CPU/GPU 占用）', 'Force zero-transcode Direct Play')}
             >
-              {bi('原画直推', 'Direct')}
+              {bi('原画', 'Direct')}
             </button>
             <button
               type="button"
               className={`dock-btn${preferredMode === 'audio-compat' ? ' active' : ''}`}
               disabled={pushing || !canTranscode}
               onClick={() => void handleSwitchMode('audio-compat')}
-              data-tip={bi(
-                '视频无损直通，仅将 TrueHD / DTS-HD 实时转为兼容 AAC 解决无声',
-                'Video passthrough; transcodes TrueHD/DTS-HD audio to AAC only',
-              )}
+              data-tip={bi('视频 0 损耗直通，仅将 TrueHD/DTS 转为 320k AAC（fMP4 HLS 秒跳+字幕）', 'Video copy + 320k AAC (fMP4 HLS + subtitles)')}
             >
-              {bi('仅转音频', 'Audio Compat')}
+              {bi('仅转音频', 'Audio')}
             </button>
             <button
               type="button"
-              className={`dock-btn${preferredMode === 'compat-1080p' ? ' active' : ''}`}
+              className={`dock-btn${compatActive ? ' active' : ''}`}
               disabled={pushing || !canTranscode}
-              onClick={() => void handleSwitchMode('compat-1080p')}
+              onClick={() =>
+                void handleSwitchMode(
+                  preferredMode === 'compat-4k' ? 'compat-1080p' : compatBtnMode,
+                )
+              }
               data-tip={bi(
-                '硬件实时转 1080p 8-bit H.264 + AAC（专治 60GB 4K 杜比视界原盘与百兆网口老电视黑屏）',
-                'Hardware real-time 1080p 8-bit H.264 + AAC for older TVs & 4K remuxes',
+                ffmpegCaps?.vulkanLibplacebo
+                  ? 'GPU 兼容压码（Vulkan HDR→SDR 映射 + fMP4 HLS 点播秒跳，再点可切 1080p）'
+                  : 'GPU 兼容压码（4K HEVC / 1080p H.264 + fMP4 HLS 点播秒跳）',
+                'GPU Transcode with fMP4 HLS instant seek & HDR tone mapping (click again to toggle 1080p)',
               )}
             >
-              {bi('兼容转码', 'Compat Transcode')}
+              {activeCompatEffective === 'compat-4k'
+                ? bi('4K 压码', '4K GPU')
+                : activeCompatEffective === 'compat-1080p'
+                  ? bi('1080p 兼容', '1080p')
+                  : bi('兼容转码', 'Compat')}
             </button>
           </div>
         </div>
@@ -368,7 +480,7 @@ export function CinemaView({
                     {stateChipText}
                   </span>
                   {pos.speedMbs > 0 ? ` · ${pos.speedMbs.toFixed(1)} MB/s` : ''}
-                  {activeMedia.subtitleDetected ? bi(' · 字幕', ' · Sub') : ''}
+                  {subtitleTracks.length > 0 ? bi(` · ${subtitleTracks.length} 字幕`, ` · ${subtitleTracks.length} Sub`) : ''}
                 </div>
               </div>
               <button
@@ -376,21 +488,73 @@ export function CinemaView({
                 className="mode-kicker"
                 onClick={handlePickVideo}
                 disabled={pushing}
-                data-tip={bi(
-                  '切换推送另一部本地视频（旧链接与转码进程自动销毁）',
-                  'Switch to another local movie (previous stream is cleaned up automatically)',
-                )}
+                data-tip={bi('换播另一部影片（自动保存当前断点并回收旧进程）', 'Switch movie (auto-saves resume point)')}
               >
                 {bi('换片', 'Change')}
               </button>
             </div>
 
-            {tvOutdated && (
+            {activeBanner === 'error' && pos.playerError && (
+              <div className="cinema-hint-bar err">
+                <span className="cinema-hint-text" title={pos.playerError}>
+                  {pos.playerError}
+                </span>
+                {canTranscode && activeMedia.transcodeMode !== 'compat-1080p' && (
+                  <button
+                    type="button"
+                    className="diag-mini-btn"
+                    disabled={pushing}
+                    onClick={() =>
+                      void handleSwitchMode(
+                        activeMedia.transcodeMode === 'direct' && /音轨|audio/i.test(pos.playerError ?? '')
+                          ? 'audio-compat'
+                          : 'compat-1080p',
+                      )
+                    }
+                  >
+                    {pushing ? bi('切换中…', 'Switching…') : bi('降级 1080p', 'Use 1080p')}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {activeBanner === 'resume' && activeMedia.resumeSec && (
               <div className="cinema-hint-bar">
                 <span className="cinema-hint-text">
                   {bi(
-                    '当前电视端为旧版，建议一键升级至 v0.1.7（解锁硬件 HEVC 4K60、无损 LPCM 锁相与 4K 优化）',
-                    'Outdated TV app detected — upgrade to v0.1.7 for HW HEVC 4K60, lossless LPCM & 4K optimizations',
+                    `上次观看到 ${formatDuration(activeMedia.resumeSec)}，是否直接续播？`,
+                    `Previously watched to ${formatDuration(activeMedia.resumeSec)}. Resume?`,
+                  )}
+                </span>
+                <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className="diag-mini-btn"
+                    onClick={() => {
+                      const sec = activeMedia.resumeSec ?? 0;
+                      setResumeDismissed(true);
+                      void runControl('seek', sec);
+                    }}
+                  >
+                    {bi('继续播放', 'Resume')}
+                  </button>
+                  <button
+                    type="button"
+                    className="mode-kicker"
+                    onClick={() => setResumeDismissed(true)}
+                  >
+                    {bi('忽略', 'Dismiss')}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {activeBanner === 'outdated' && (
+              <div className="cinema-hint-bar">
+                <span className="cinema-hint-text">
+                  {bi(
+                    '电视端为旧版，一键升级至 v0.1.8 解锁点播 fMP4 HLS 秒跳、MKV 内嵌字幕与硬件能力自动协商',
+                    'Upgrade TV app to v0.1.8 for fMP4 HLS instant seek, MKV subtitles & auto hardware negotiation',
                   )}
                 </span>
                 <button type="button" className="diag-mini-btn" onClick={onOpenAdb}>
@@ -399,25 +563,19 @@ export function CinemaView({
               </div>
             )}
 
-            {showCompatHintBanner && (
-              <div className={`cinema-hint-bar${pos.playerError ? ' err' : ''}`}>
-                <span className="cinema-hint-text" title={pos.playerError ?? activeMedia.recommendReason ?? ''}>
-                  {pos.playerError ?? activeMedia.recommendReason}
+            {activeBanner === 'compat' && (
+              <div className="cinema-hint-bar">
+                <span className="cinema-hint-text" title={activeMedia.recommendReason ?? ''}>
+                  {activeMedia.recommendReason}
                 </span>
                 {canTranscode && (
                   <button
                     type="button"
                     className="diag-mini-btn"
                     disabled={pushing}
-                    onClick={() =>
-                      void handleSwitchMode(
-                        /音轨|audio/i.test(pos.playerError ?? '')
-                          ? 'audio-compat'
-                          : (activeMedia.recommendMode ?? 'compat-1080p'),
-                      )
-                    }
+                    onClick={() => void handleSwitchMode(activeMedia.recommendMode ?? 'compat-1080p')}
                   >
-                    {pushing ? bi('切换中…', 'Switching…') : bi('切兼容转码', 'Use Compat')}
+                    {pushing ? bi('切换中…', 'Switching…') : bi('切兼容模式', 'Use Compat')}
                   </button>
                 )}
               </div>
@@ -442,7 +600,9 @@ export function CinemaView({
               />
               <div className="cinema-time-row num">
                 <span>{formatDuration(displaySec)}</span>
-                <span>{activeMedia.encoderLabel}</span>
+                <span data-tip={activeMedia.decisionReason ?? activeMedia.encoderLabel}>
+                  {activeMedia.encoderLabel}
+                </span>
                 <span>{maxSec > 1 ? formatDuration(maxSec) : '--:--'}</span>
               </div>
             </div>
@@ -478,21 +638,41 @@ export function CinemaView({
                     className="dock-btn"
                     onClick={() => void handleCycleAudioTrack()}
                     data-tip={bi(
-                      `点击切换音轨（当前：${currentTrack?.label ?? '默认'}，共 ${activeMedia.audioTracks.length} 轨）`,
-                      `Switch audio track (Current: ${currentTrack?.label ?? 'Default'})`,
+                      `点击切换音轨（当前：${currentTrack?.label ?? '默认'}）`,
+                      `Switch audio track (${currentTrack?.label ?? 'Default'})`,
                     )}
                   >
                     {bi(`音轨 ${audioIdx + 1}/${activeMedia.audioTracks.length}`, `Audio ${audioIdx + 1}/${activeMedia.audioTracks.length}`)}
+                  </button>
+                )}
+                {activeMedia.viaTvApp && subtitleTracks.length > 0 && (
+                  <button
+                    type="button"
+                    className={`dock-btn${subIdx >= 0 ? ' active' : ''}`}
+                    onClick={() => void handleCycleSubtitle()}
+                    data-tip={bi(
+                      currentSub ? `点击切换字幕（当前：${currentSub.label}）` : '字幕已关闭，点击开启',
+                      currentSub ? `Subtitle: ${currentSub.label}` : 'Subtitles off; click to enable',
+                    )}
+                  >
+                    {subIdx >= 0 ? bi(`字幕 ${subIdx + 1}`, `Sub ${subIdx + 1}`) : bi('字幕关', 'Sub Off')}
+                  </button>
+                )}
+                {activeMedia.viaTvApp && !tvOutdated && (
+                  <button
+                    type="button"
+                    className="dock-btn num"
+                    onClick={() => void handleCycleSpeed()}
+                    data-tip={bi('切换播放倍速', 'Cycle playback speed')}
+                  >
+                    {SPEEDS[speedIdx]}x
                   </button>
                 )}
                 <button
                   type="button"
                   className="dock-btn danger"
                   onClick={() => void onStopMedia()}
-                  data-tip={bi(
-                    '停止电视播放并立即吊销本地文件访问 Token 与转码进程',
-                    'Stop TV playback and revoke local file stream token',
-                  )}
+                  data-tip={bi('停止播放、保存断点并清理转码与切片缓存', 'Stop playback & clean up stream')}
                 >
                   {bi('停止', 'Stop')}
                 </button>
@@ -552,7 +732,7 @@ export function CinemaView({
 
           <div style={{ fontSize: 15, fontWeight: 600, textAlign: 'center' }}>
             {pushing
-              ? bi('正在准备并推送至电视…', 'Preparing & pushing to TV…')
+              ? bi('正在智能匹配最佳通路并推送至电视…', 'Selecting optimal playback path & pushing…')
               : dragHover
                 ? bi('松开鼠标，立即推送到电视', 'Drop to push to TV immediately')
                 : bi('将本地视频拖到这里，或点击选片', 'Drop a local movie here, or pick a file')}

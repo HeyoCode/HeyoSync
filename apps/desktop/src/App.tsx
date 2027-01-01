@@ -54,6 +54,12 @@ export function App() {
   const [activeMedia, setActiveMedia] = useState<MediaSessionDto | null>(null);
   const [pushing, setPushing] = useState(false);
   const [dragHover, setDragHover] = useState(false);
+  const [cinemaMode, setCinemaMode] = useState<MediaTranscodeMode>('auto');
+  const [cinemaCustomSub, setCinemaCustomSub] = useState<string | null>(null);
+  const cinemaModeRef = useRef<MediaTranscodeMode>('auto');
+  cinemaModeRef.current = cinemaMode;
+  const cinemaCustomSubRef = useRef<string | null>(null);
+  cinemaCustomSubRef.current = cinemaCustomSub;
 
   // Phase 2：实时画面投屏与网页极速端态
   const [sources, setSources] = useState<CaptureSourceInfo[]>([]);
@@ -432,13 +438,13 @@ export function App() {
       videoPath: string,
       subtitlePath?: string | null,
       pin?: string | null,
-      transcodeMode: MediaTranscodeMode = 'direct',
+      transcodeMode: MediaTranscodeMode = 'auto',
       startSec = 0,
       audioIndex = 0,
-    ) => {
+    ): Promise<boolean> => {
       if (!selectedDevice) {
         showToast(bi('请先在顶部选择一台局域网电视', 'Please select a LAN TV from the top pill first'), true);
-        return;
+        return false;
       }
       setPushing(true);
       try {
@@ -463,6 +469,7 @@ export function App() {
             `Streaming (${dto.encoderLabel}): ${dto.title}`,
           ),
         );
+        return true;
       } catch (err) {
         const msg = String(err);
         if (msg.includes('PIN_REQUIRED')) {
@@ -486,6 +493,7 @@ export function App() {
           setPinPrompt(null);
           showToast(msg, true);
         }
+        return false;
       } finally {
         setPushing(false);
       }
@@ -518,7 +526,9 @@ export function App() {
           const video = event.payload.paths.find((p) => VIDEO_EXT_RE.test(p));
           if (video) {
             setView('cinema');
-            void pushFileRef.current(video);
+            const subToUse = cinemaCustomSubRef.current;
+            setCinemaCustomSub(null);
+            void pushFileRef.current(video, subToUse, null, cinemaModeRef.current, 0, 0);
           } else if (event.payload.paths.length > 0) {
             showToastRef.current(
               biRef.current(
@@ -954,6 +964,10 @@ export function App() {
             <CinemaView
               selectedDevice={selectedDevice}
               activeMedia={activeMedia}
+              preferredMode={cinemaMode}
+              onPreferredModeChange={setCinemaMode}
+              customSub={cinemaCustomSub}
+              onCustomSubChange={setCinemaCustomSub}
               dragHover={dragHover}
               pushing={pushing}
               onBack={() => setView('home')}

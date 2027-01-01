@@ -55,7 +55,7 @@ class StreamServer(
         )
         fun onPrivacyMask(masked: Boolean)
         fun onStreamStop()
-        fun onMediaPush(url: String, subUrl: String?, title: String, mediaSeq: Long)
+        fun onMediaPush(url: String, subUrl: String?, title: String, mediaSeq: Long, startMs: Long = 0L)
         fun onMediaCmd(action: String, value: String?)
         fun onVideoFrame(
             data: ByteArray,
@@ -313,6 +313,16 @@ class StreamServer(
                 }
             }
 
+            // 先完成耗时 30~200ms 的硬件能力扫描，再退役旧连接并立即发送 HELLO_ACK，极大压缩换连空窗杜绝误报断连
+            val avcLimits = LowLatencyVideoDecoder.queryHardwareAvcLimits(context)
+            val hevcLimits = LowLatencyVideoDecoder.queryHardwareHevcLimits(context)
+            val hevcMain10 = LowLatencyVideoDecoder.queryHardwareHevcMain10(context)
+            val supportsHdr10 = LowLatencyVideoDecoder.queryDisplayHdr10(context)
+            val supportsDolbyVision = LowLatencyVideoDecoder.queryDisplayDolbyVision(context)
+            val totalRamMb = LowLatencyVideoDecoder.queryTotalRamMb(context)
+            val videoCodecs = if (hevcLimits != null) listOf("h264", "hevc") else listOf("h264")
+            val audioCodecs = LowLatencyVideoDecoder.querySupportedAudioCodecs(ffmpegAudioAvailable)
+
             // 鉴权正式通过：原子替换旧会话（旧连接在此刻才被安全退役，防止未鉴权误连打断在播流）
             val newSess = ControlSession(socket, output, socket.inetAddress, AtomicBoolean(true))
             val prevSess = activeSession
@@ -328,14 +338,6 @@ class StreamServer(
             }
 
             socket.soTimeout = 0
-            val avcLimits = LowLatencyVideoDecoder.queryHardwareAvcLimits(context)
-            val hevcLimits = LowLatencyVideoDecoder.queryHardwareHevcLimits(context)
-            val videoCodecs = if (hevcLimits != null) listOf("h264", "hevc") else listOf("h264")
-            val audioCodecs = if (ffmpegAudioAvailable) {
-                listOf("lpcm", "ac3", "eac3", "dts", "flac", "aac", "mp3", "pcm", "vorbis", "opus")
-            } else {
-                listOf("lpcm", "aac", "mp3", "pcm")
-            }
             sendJson(output, JSONObject().apply {
                 put("type", "HELLO_ACK")
                 put("device_name", deviceName)
@@ -350,6 +352,11 @@ class StreamServer(
                     put("hevc_max_height", hevcLimits[1])
                     put("hevc_max_blocks_per_sec", hevcLimits[2])
                 }
+                put("hevc_main10", hevcMain10)
+                put("supports_hdr10", supportsHdr10)
+                put("supports_dolby_vision", supportsDolbyVision)
+                put("total_ram_mb", totalRamMb)
+                put("supports_hls", true)
                 put("video_codecs", JSONArray(videoCodecs))
                 put("audio_ext", JSONArray(audioCodecs))
             })
@@ -431,8 +438,9 @@ class StreamServer(
                         val sub = msg.optString("sub_url").takeIf { it.isNotBlank() }
                         val title = msg.optString("title").ifBlank { TvI18n.defaultMediaTitle() }
                         val mediaSeq = msg.optLong("media_seq", 0L)
+                        val startMs = msg.optLong("start_ms", 0L).coerceAtLeast(0L)
                         if (url.isNotBlank()) {
-                            listener.onMediaPush(url, sub, title, mediaSeq)
+                            listener.onMediaPush(url, sub, title, mediaSeq, startMs)
                         }
                     }
                     "MEDIA_CMD" -> {

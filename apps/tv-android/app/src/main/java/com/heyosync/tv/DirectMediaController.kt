@@ -1,6 +1,8 @@
 package com.heyosync.tv
 
 import android.content.Context
+import android.graphics.Color
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -17,15 +19,16 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * 本地高清影片直推控制器（基于 Jetpack Media3 ExoPlayer）：
- * 1) 时间优先短窗口缓冲（转码 16MB/500ms 起播，原画 32MB/1000ms 起播 + prioritizeTimeOverSizeThresholds 防死锁）；
- * 2) HTTP 连接/读取超时 18s / 28s，适配 60GB MKV 大偏移 Range 索引解析与首包门控；
- * 3) 所有 ExoPlayer 访问严格固定在主线程，通过主线程定时快照 @Volatile telemetrySnapshot 无锁供后台遥测线程读取，彻底杜绝跨线程 IllegalStateException。
+ * 本地高清影片直推与按需点播 fMP4 HLS 控制器（基于 Jetpack Media3 ExoPlayer）：
+ * 1) 依据设备真实物理内存动态配置缓冲池（24 / 48 / 80 MB），在防止老电视 OOM 的同时显著提升 60GB 原盘抗抖动能力；
+ * 2) 原生支持点播 fMP4 HLS（.m3u8），全长进度条、快进/快退与独立 WebVTT 字幕轨均由 ExoPlayer 原生秒级调度；
+ * 3) 所有 ExoPlayer 访问严格固定在主线程，通过 @Volatile telemetrySnapshot 无锁供后台遥测线程读取。
  */
 class DirectMediaController(
     private val context: Context,
@@ -37,17 +40,29 @@ class DirectMediaController(
         private set
     @Volatile var isTranscodeStream: Boolean = false
         private set
+    @Volatile var isHlsStream: Boolean = false
+        private set
+
+    /** 仅老式无定长单流 /transcode/ 需要回传桌面端重定位 FFmpeg；点播 HLS 与原画直推均支持原生秒跳 */
+    val isLegacyTsTranscodeStream: Boolean
+        get() = isTranscodeStream && !isHlsStream
 
     @Volatile private var playbackStateLabel: String = "IDLE"
     @Volatile private var lastErrorMessage: String? = null
     @Volatile private var audioFallbackAttempted: Boolean = false
     @Volatile private var currentMediaSeq: Long = 0L
+    @Volatile private var initialStartMs: Long = 0L
+    @Volatile private var pendingSubTrackIndex: Int? = null
     @Volatile private var telemetrySnapshot: String = emptyTelemetryJson()
 
     private val appVer: String by lazy {
         runCatching {
-            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0.1.7"
-        }.getOrDefault("0.1.7")
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0.1.8"
+        }.getOrDefault("0.1.8")
+    }
+
+    private val totalRamMb: Int by lazy {
+        LowLatencyVideoDecoder.queryTotalRamMb(context)
     }
 
     private val snapshotTicker = object : Runnable {
@@ -68,12 +83,21 @@ class DirectMediaController(
         }.getOrDefault(false)
     }
 
-    fun attachAndPlay(playerView: PlayerView, url: String, subUrl: String?, mediaSeq: Long = 0L) {
+    fun attachAndPlay(
+        playerView: PlayerView,
+        url: String,
+        subUrl: String?,
+        mediaSeq: Long = 0L,
+        startMs: Long = 0L
+    ) {
         stop()
         currentMediaSeq = mediaSeq
+        initialStartMs = startMs.coerceAtLeast(0L)
         lastErrorMessage = null
         audioFallbackAttempted = false
-        isTranscodeStream = url.contains("/transcode/")
+        pendingSubTrackIndex = null
+        isHlsStream = url.contains("/hls/") || url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
+        isTranscodeStream = url.contains("/transcode/") || isHlsStream
         playbackStateLabel = "BUFFERING"
         // 在 ExoPlayer 初始化耗时窗口内立即刷新快照（带最新 media_seq 与 BUFFERING），杜绝后台线程发出旧 IDLE 假“播放中”
         refreshTelemetryOnMainThread()
@@ -84,24 +108,31 @@ class DirectMediaController(
             setEnableDecoderFallback(true)
         }
 
-        val loadControl = if (isTranscodeStream) {
+        // 依据设备物理内存与流类型自适应分配缓冲上限，大幅降低 60GB 原盘与 HLS 点播的局域网抖动卡顿
+        val loadControl = if (isLegacyTsTranscodeStream) {
             DefaultLoadControl.Builder()
-                .setBufferDurationsMs(1_500, 5_000, 500, 1_500)
+                .setBufferDurationsMs(1_500, 6_000, 500, 1_500)
                 .setTargetBufferBytes(16 * 1024 * 1024)
                 .setPrioritizeTimeOverSizeThresholds(true)
                 .build()
         } else {
+            val (minMs, maxMs, targetBytes) = when {
+                totalRamMb < 1800 -> Triple(2_000, 10_000, 24 * 1024 * 1024)
+                totalRamMb <= 3200 -> Triple(2_500, 18_000, 48 * 1024 * 1024)
+                else -> Triple(2_500, 25_000, 80 * 1024 * 1024)
+            }
             DefaultLoadControl.Builder()
-                .setBufferDurationsMs(2_000, 5_000, 1_000, 2_000)
-                .setTargetBufferBytes(32 * 1024 * 1024)
+                .setBufferDurationsMs(minMs, maxMs, 1_000, 2_000)
+                .setTargetBufferBytes(targetBytes)
                 .setPrioritizeTimeOverSizeThresholds(true)
                 .build()
         }
 
         val httpFactory = DefaultHttpDataSource.Factory()
             .setConnectTimeoutMs(18_000)
-            .setReadTimeoutMs(28_000)
+            .setReadTimeoutMs(30_000)
             .setAllowCrossProtocolRedirects(true)
+            .setKeepPostFor302Redirects(false)
             .setUserAgent("HeyoSyncTV/$appVer")
 
         val exo = ExoPlayer.Builder(context, renderersFactory)
@@ -144,6 +175,18 @@ class DirectMediaController(
             }
 
             override fun onTracksChanged(tracks: Tracks) {
+                val pending = pendingSubTrackIndex
+                if (pending != null) {
+                    if (pending < 0) {
+                        exo.trackSelectionParameters = exo.trackSelectionParameters
+                            .buildUpon()
+                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                            .build()
+                        pendingSubTrackIndex = null
+                    } else if (selectTrackByIndex(C.TRACK_TYPE_TEXT, pending)) {
+                        pendingSubTrackIndex = null
+                    }
+                }
                 refreshTelemetryOnMainThread()
             }
 
@@ -179,13 +222,34 @@ class DirectMediaController(
         })
 
         playerView.player = exo
+        // 影院级清晰字幕样式：白字 + 半透明深底 + 柔和黑描边，兼顾明亮与暗场画面可读性
+        playerView.subtitleView?.apply {
+            setApplyEmbeddedStyles(false)
+            setStyle(
+                CaptionStyleCompat(
+                    Color.WHITE,
+                    Color.parseColor("#88000000"),
+                    Color.TRANSPARENT,
+                    CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                    Color.BLACK,
+                    Typeface.DEFAULT_BOLD
+                )
+            )
+            setFractionalTextSize(0.055f)
+            setBottomPaddingFraction(0.06f)
+        }
 
         val builder = MediaItem.Builder().setUri(Uri.parse(url))
-        if (!isTranscodeStream && !subUrl.isNullOrBlank()) {
+        if (isHlsStream) {
+            builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        }
+        // 只要桌面端下发了非空外挂字幕 URL（原画直推或 DirectStream 偏移 WebVTT），均安全挂载并剥离 query 判定后缀
+        if (!subUrl.isNullOrBlank()) {
+            val cleanSubUrl = subUrl.substringBefore('?')
             val mime = when {
-                subUrl.endsWith(".vtt", ignoreCase = true) -> MimeTypes.TEXT_VTT
-                subUrl.endsWith(".ass", ignoreCase = true) ||
-                    subUrl.endsWith(".ssa", ignoreCase = true) -> MimeTypes.TEXT_SSA
+                cleanSubUrl.endsWith(".vtt", ignoreCase = true) -> MimeTypes.TEXT_VTT
+                cleanSubUrl.endsWith(".ass", ignoreCase = true) ||
+                    cleanSubUrl.endsWith(".ssa", ignoreCase = true) -> MimeTypes.TEXT_SSA
                 else -> MimeTypes.APPLICATION_SUBRIP
             }
             val subCfg = MediaItem.SubtitleConfiguration.Builder(Uri.parse(subUrl))
@@ -197,14 +261,19 @@ class DirectMediaController(
             builder.setSubtitleConfigurations(listOf(subCfg))
         }
 
-        exo.setMediaItem(builder.build())
+        val item = builder.build()
+        if (startMs > 0L) {
+            exo.setMediaItem(item, startMs)
+        } else {
+            exo.setMediaItem(item)
+        }
         exo.prepare()
         exo.playWhenReady = true
         player = exo
         refreshTelemetryOnMainThread()
         mainHandler.removeCallbacks(snapshotTicker)
         mainHandler.postDelayed(snapshotTicker, 500L)
-        Log.i(TAG, "Media3 直推已启动 url=$url ffmpegExt=$ffmpegAudioAvailable")
+        Log.i(TAG, "Media3 播放已启动 url=$url hls=$isHlsStream ram=${totalRamMb}MB ffmpegExt=$ffmpegAudioAvailable")
     }
 
     private fun isAudioDecoderError(error: PlaybackException): Boolean {
@@ -269,24 +338,34 @@ class DirectMediaController(
                 val v = (value?.toFloatOrNull() ?: 50f).coerceIn(0f, 100f) / 100f
                 exo.volume = v
             }
+            "speed" -> {
+                val spd = (value?.toFloatOrNull() ?: 1.0f).coerceIn(0.5f, 2.5f)
+                exo.setPlaybackSpeed(spd)
+            }
             "audio_track" -> selectTrackByIndex(C.TRACK_TYPE_AUDIO, value?.toIntOrNull() ?: 0)
             "sub_track" -> {
                 val idx = value?.toIntOrNull() ?: -1
                 if (idx < 0) {
+                    pendingSubTrackIndex = null
                     exo.trackSelectionParameters = exo.trackSelectionParameters
                         .buildUpon()
                         .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
                         .build()
                 } else {
-                    selectTrackByIndex(C.TRACK_TYPE_TEXT, idx)
+                    if (selectTrackByIndex(C.TRACK_TYPE_TEXT, idx)) {
+                        pendingSubTrackIndex = null
+                    } else {
+                        // BUFFERING 阶段轨道表尚未就绪时暂存，待 onTracksChanged 到达立即补应用
+                        pendingSubTrackIndex = idx
+                    }
                 }
             }
         }
         refreshTelemetryOnMainThread()
     }
 
-    private fun selectTrackByIndex(trackType: Int, targetIndex: Int) {
-        val exo = player ?: return
+    private fun selectTrackByIndex(trackType: Int, targetIndex: Int): Boolean {
+        val exo = player ?: return false
         var cursor = 0
         for (group in exo.currentTracks.groups) {
             if (group.type != trackType) continue
@@ -297,11 +376,12 @@ class DirectMediaController(
                         .setTrackTypeDisabled(trackType, false)
                         .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i))
                         .build()
-                    return
+                    return true
                 }
                 cursor++
             }
         }
+        return false
     }
 
     /** 仅在主线程调用：采集 ExoPlayer 最新状态序列化为不可变快照字符串 */
@@ -336,7 +416,7 @@ class DirectMediaController(
 
         val obj = JSONObject().apply {
             put("media_seq", currentMediaSeq)
-            put("position_ms", exo?.currentPosition ?: 0L)
+            put("position_ms", exo?.currentPosition ?: initialStartMs)
             put("duration_ms", (exo?.duration ?: 0L).coerceAtLeast(0L))
             put("playing", exo?.isPlaying == true)
             put("playback_state", playbackStateLabel)
@@ -369,7 +449,10 @@ class DirectMediaController(
         }
         player = null
         isTranscodeStream = false
+        isHlsStream = false
         currentMediaSeq = 0L
+        initialStartMs = 0L
+        pendingSubTrackIndex = null
         playbackStateLabel = "IDLE"
         lastErrorMessage = null
         telemetrySnapshot = emptyTelemetryJson()

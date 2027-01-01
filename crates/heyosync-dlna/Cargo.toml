@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 axum = "0.8"
 bytes.workspace = true
+encoding_rs = "0.8"
 futures-util = "0.3"
 heyosync-core = { path = "../heyosync-core" }
 quick-xml = "0.37"

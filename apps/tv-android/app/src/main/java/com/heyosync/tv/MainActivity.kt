@@ -223,7 +223,7 @@ class MainActivity : Activity(), StreamServer.Listener {
                     return true
                 }
                 KeyEvent.KEYCODE_DPAD_LEFT -> {
-                    if (mediaController.isTranscodeStream) {
+                    if (mediaController.isLegacyTsTranscodeStream) {
                         streamServer?.requestRemoteSeek(-15)
                     } else {
                         mediaController.seekRelativeMs(-15_000L)
@@ -232,7 +232,7 @@ class MainActivity : Activity(), StreamServer.Listener {
                     return true
                 }
                 KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                    if (mediaController.isTranscodeStream) {
+                    if (mediaController.isLegacyTsTranscodeStream) {
                         streamServer?.requestRemoteSeek(15)
                     } else {
                         mediaController.seekRelativeMs(15_000L)
@@ -735,7 +735,7 @@ class MainActivity : Activity(), StreamServer.Listener {
         }
     }
 
-    override fun onMediaPush(url: String, subUrl: String?, title: String, mediaSeq: Long) {
+    override fun onMediaPush(url: String, subUrl: String?, title: String, mediaSeq: Long, startMs: Long) {
         mainHandler.post {
             if (isFinishing || isDestroyed) return@post
             activeLiveSpec = null
@@ -748,7 +748,7 @@ class MainActivity : Activity(), StreamServer.Listener {
             standbyLayer.visibility = View.GONE
             playerView.visibility = View.VISIBLE
             hudTitle.text = title
-            mediaController.attachAndPlay(playerView, url, subUrl, mediaSeq)
+            mediaController.attachAndPlay(playerView, url, subUrl, mediaSeq, startMs)
             showHudTemporarily()
         }
     }

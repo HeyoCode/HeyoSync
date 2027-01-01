@@ -7,7 +7,9 @@ export type QualityPreset = 'presentation' | 'cinema' | 'low-bandwidth';
 export type CastMode = 'idle' | 'screen-live' | 'media-direct' | 'web-receiver';
 export type CaptureSourceKind = 'monitor' | 'window';
 export type LiveTransportMode = 'heyosync-tv' | 'web' | 'dlna-ts';
-export type MediaTranscodeMode = 'direct' | 'audio-compat' | 'compat-1080p';
+export type MediaTranscodeMode = 'auto' | 'direct' | 'audio-compat' | 'compat-4k' | 'compat-1080p';
+export type PlaybackTier = 'direct-play' | 'direct-stream' | 'transcode4k-hevc' | 'transcode1080p-h264';
+export type StreamProtocol = 'http-range' | 'vod-hls' | 'legacy-ts';
 
 export interface FfmpegCapabilities {
   available: boolean;
@@ -16,6 +18,15 @@ export interface FfmpegCapabilities {
   videoEncoder: string;
   isHardware: boolean;
   cudaFullPipeline?: boolean;
+  hdrTonemapFilter?: boolean;
+  hevcEncoder?: string | null;
+  hevc10bit?: boolean;
+  vulkanLibplacebo?: boolean;
+}
+
+export interface MediaSubtitleOption {
+  index: number;
+  label: string;
 }
 
 export interface ProbedAudioTrack {
@@ -148,7 +159,11 @@ export interface MediaSessionDto {
   mime: string;
   viaTvApp?: boolean;
   tvVersionCode?: number | null;
+  requestedMode?: MediaTranscodeMode;
   transcodeMode: MediaTranscodeMode;
+  effectiveTier?: PlaybackTier;
+  streamProtocol?: StreamProtocol;
+  decisionReason?: string;
   encoderLabel: string;
   ffmpegAvailable: boolean;
   durationSec: number;
@@ -158,6 +173,14 @@ export interface MediaSessionDto {
   recommendReason: string | null;
   audioTracks: ProbedAudioTrack[];
   selectedAudioIndex: number;
+  subtitleTracks?: MediaSubtitleOption[];
+  resumeSec?: number | null;
+}
+
+export interface TvTrackInfo {
+  index: number;
+  label: string;
+  selected: boolean;
 }
 
 export interface DlnaPositionInfo {
@@ -172,6 +195,8 @@ export interface DlnaPositionInfo {
   activeStreams: number;
   transcodeMode: MediaTranscodeMode;
   selectedAudioIndex: number;
+  tvSubTracks?: TvTrackInfo[];
+  tvAudioTracks?: TvTrackInfo[];
 }
 
 export interface FirewallStatus {
@@ -274,7 +299,7 @@ export interface UpdateProgressEvent {
 }
 
 export const DEFAULT_SNAPSHOT: AppStateSnapshot = {
-  version: '0.2.1',
+  version: '0.3.0',
   hostLanIp: null,
   firewallAllowed: true,
   devices: [],
@@ -330,7 +355,7 @@ export const api = {
       videoPath,
       subtitlePath: subtitlePath ?? null,
       pin: pin ?? null,
-      transcodeMode: transcodeMode ?? 'direct',
+      transcodeMode: transcodeMode ?? 'auto',
       startSec: startSec ?? 0,
       audioIndex: audioIndex ?? 0,
     }),

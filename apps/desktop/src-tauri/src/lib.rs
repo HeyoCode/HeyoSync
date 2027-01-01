@@ -1,6 +1,7 @@
 mod diagnostics;
 mod firewall;
 mod live_cast;
+mod resume;
 mod tray;
 mod updater;
 
@@ -17,8 +18,9 @@ use heyosync_discovery::{
     list_lan_interfaces, pick_lan_ip_for_target, DeviceRegistry, LocalInterface,
 };
 use heyosync_dlna::{
-    detect_ffmpeg_capabilities, probe_media_file, DlnaClient, FfmpegCapabilities,
-    HostedMediaHandle, MediaHttpServer, MediaProbeInfo, MediaTranscodeMode, ProbedAudioTrack,
+    decide_playback_plan, detect_ffmpeg_capabilities, probe_keyframe_ms_before, probe_media_file,
+    DlnaClient, FfmpegCapabilities, HostedMediaHandle, MediaHttpServer, MediaProbeInfo,
+    MediaTranscodeMode, PlaybackPlan, PlaybackTier, ProbedAudioTrack, StreamProtocol, TvMediaCaps,
 };
 use heyosync_stream::{
     PendingPinSession, RemotePinPoll, TvClientError, TvConnectOutcome, TvStreamClient,
@@ -33,7 +35,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use tokio::sync::Mutex;
 
-const EMBEDDED_TV_VERSION_CODE: u32 = 8;
+const EMBEDDED_TV_VERSION_CODE: u32 = 9;
 
 /// 本地影片直推后端（透明支持免装 DLNA 与 HeyoSync TV Media3 增强端）
 enum MediaTransport {
@@ -52,18 +54,97 @@ struct ActiveMediaSession {
     handle: HostedMediaHandle,
     transport: MediaTransport,
     server: MediaHttpServer,
+    requested_mode: MediaTranscodeMode,
     mode: MediaTranscodeMode,
+    plan: PlaybackPlan,
+    play_url: String,
     encoder_label: String,
     probe: MediaProbeInfo,
     audio_index: usize,
     base_offset_sec: u64,
     stream_rev: u32,
+    resume_sec: Option<u64>,
+    last_known_pos_sec: u64,
+    seek_hold_until: Option<Instant>,
+    seek_hold_target_sec: u64,
+    last_resume_save_ts: Instant,
     last_bytes_sent: u64,
     last_speed_ts: Instant,
     last_speed_mbs: f32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaSubtitleOption {
+    /// 对应电视端 ExoPlayer 文本轨序号（0 起）；-1 表示关闭字幕
+    pub index: i32,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TvTrackInfo {
+    pub index: i32,
+    pub label: String,
+    pub selected: bool,
+}
+
 impl ActiveMediaSession {
+    fn build_subtitle_options(&self) -> Vec<MediaSubtitleOption> {
+        let mut list = Vec::new();
+        let mut idx = 0i32;
+        match self.plan.protocol {
+            StreamProtocol::HttpRange => {
+                // 反编译 Media3 1.4.1 MergingMediaSource 实证：主源内嵌字幕排 0..N-1，外挂字幕排末尾 N
+                for st in &self.probe.subtitle_tracks {
+                    list.push(MediaSubtitleOption {
+                        index: idx,
+                        label: st.label.clone(),
+                    });
+                    idx += 1;
+                }
+                if self.handle.subtitle_url.is_some() {
+                    list.push(MediaSubtitleOption {
+                        index: idx,
+                        label: "外挂字幕".to_string(),
+                    });
+                }
+            }
+            StreamProtocol::VodHls => {
+                // 与 master.m3u8 声明顺序 100% 一致：外挂字幕在前，MKV 内嵌文本字幕在后
+                if self.handle.subtitle_url.is_some() {
+                    list.push(MediaSubtitleOption {
+                        index: idx,
+                        label: "外挂字幕".to_string(),
+                    });
+                    idx += 1;
+                }
+                for st in &self.probe.subtitle_tracks {
+                    if !st.is_text {
+                        continue;
+                    }
+                    list.push(MediaSubtitleOption {
+                        index: idx,
+                        label: st.label.clone(),
+                    });
+                    idx += 1;
+                }
+            }
+            StreamProtocol::LegacyTs => {
+                // Tier 1 DirectStream 支持带 ?offset= 精准平移的 UTF-8 WebVTT 外挂字幕
+                if self.plan.tier == PlaybackTier::DirectStream
+                    && self.handle.subtitle_token.is_some()
+                {
+                    list.push(MediaSubtitleOption {
+                        index: 0,
+                        label: "外挂字幕".to_string(),
+                    });
+                }
+            }
+        }
+        list
+    }
+
     fn build_dto(&self) -> MediaSessionDto {
         let caps = detect_ffmpeg_capabilities();
         let mut parts = Vec::new();
@@ -81,36 +162,30 @@ impl ActiveMediaSession {
                 parts.push(format!("{mbps:.1} Mbps"));
             }
         }
-        let play_url = if self.mode == MediaTranscodeMode::Direct {
-            self.handle.video_url.clone()
-        } else {
-            self.server.transcode_url(
-                &self.handle.video_token,
-                self.mode,
-                self.base_offset_sec,
-                self.audio_index,
-                self.stream_rev,
-            )
+        let subtitle_tracks = self.build_subtitle_options();
+        let mime = match self.plan.protocol {
+            StreamProtocol::HttpRange => self.handle.mime.to_string(),
+            StreamProtocol::VodHls => "application/vnd.apple.mpegurl".to_string(),
+            StreamProtocol::LegacyTs => "video/mp2t".to_string(),
         };
         MediaSessionDto {
             title: self.handle.title.clone(),
             video_path: self.video_path.clone(),
             subtitle_path: self.subtitle_path.clone(),
-            video_url: play_url,
-            subtitle_detected: self.mode == MediaTranscodeMode::Direct
-                && self.handle.subtitle_url.is_some(),
+            video_url: self.play_url.clone(),
+            subtitle_detected: !subtitle_tracks.is_empty(),
             size_bytes: self.handle.size_bytes,
-            mime: if self.mode == MediaTranscodeMode::Direct {
-                self.handle.mime.to_string()
-            } else {
-                "video/mp2t".to_string()
-            },
+            mime,
             via_tv_app: matches!(self.transport, MediaTransport::HeyoSyncTv { .. }),
             tv_version_code: match &self.transport {
                 MediaTransport::HeyoSyncTv { client } => Some(client.hello_ack.version_code),
                 MediaTransport::Dlna { .. } => None,
             },
+            requested_mode: self.requested_mode,
             transcode_mode: self.mode,
+            effective_tier: self.plan.tier,
+            stream_protocol: self.plan.protocol,
+            decision_reason: self.plan.reason.clone(),
             encoder_label: self
                 .server
                 .active_encoder_label()
@@ -123,6 +198,8 @@ impl ActiveMediaSession {
             recommend_reason: self.probe.recommend_reason.clone(),
             audio_tracks: self.probe.audio_tracks.clone(),
             selected_audio_index: self.audio_index,
+            subtitle_tracks,
+            resume_sec: self.resume_sec,
         }
     }
 }
@@ -139,7 +216,11 @@ pub struct MediaSessionDto {
     pub mime: String,
     pub via_tv_app: bool,
     pub tv_version_code: Option<u32>,
+    pub requested_mode: MediaTranscodeMode,
     pub transcode_mode: MediaTranscodeMode,
+    pub effective_tier: PlaybackTier,
+    pub stream_protocol: StreamProtocol,
+    pub decision_reason: String,
     pub encoder_label: String,
     pub ffmpeg_available: bool,
     pub duration_sec: u64,
@@ -149,6 +230,8 @@ pub struct MediaSessionDto {
     pub recommend_reason: Option<String>,
     pub audio_tracks: Vec<ProbedAudioTrack>,
     pub selected_audio_index: usize,
+    pub subtitle_tracks: Vec<MediaSubtitleOption>,
+    pub resume_sec: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -165,6 +248,10 @@ pub struct MediaPositionDto {
     pub active_streams: usize,
     pub transcode_mode: MediaTranscodeMode,
     pub selected_audio_index: usize,
+    #[serde(default)]
+    pub tv_sub_tracks: Vec<TvTrackInfo>,
+    #[serde(default)]
+    pub tv_audio_tracks: Vec<TvTrackInfo>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -301,7 +388,19 @@ impl BackendState {
     }
 
     async fn stop_all_sessions(&self) {
-        if let Some(old_media) = self.active_media.lock().await.take() {
+        let old_media_opt = { self.active_media.lock().await.take() };
+        if let Some(old_media) = old_media_opt {
+            // 释放 active_media 锁后在阻塞线程池保序 .await 写断点（<2ms），防止停播清断点与 15s 轮询乱序覆写
+            if old_media.last_known_pos_sec > 0 {
+                let vp = old_media.video_path.clone();
+                let sz = old_media.handle.size_bytes;
+                let pos = old_media.last_known_pos_sec;
+                let dur = old_media.probe.duration_sec;
+                let _ = tokio::task::spawn_blocking(move || {
+                    resume::save_resume_position(&vp, sz, pos, dur);
+                })
+                .await;
+            }
             match old_media.transport {
                 MediaTransport::Dlna { av_transport_url, .. } => {
                     let _ = self.dlna_client.stop(&av_transport_url).await;
@@ -312,7 +411,8 @@ impl BackendState {
             }
             old_media.server.revoke(&old_media.handle).await;
         }
-        if let Some(old_live) = self.active_live.lock().await.take() {
+        let old_live_opt = { self.active_live.lock().await.take() };
+        if let Some(old_live) = old_live_opt {
             old_live.stop(&self.dlna_client).await;
         }
         let mut snap = self.snapshot.lock().await;
@@ -1164,7 +1264,7 @@ async fn push_local_media(
     }
     .ok_or_else(|| "请先选择一台局域网电视".to_string())?;
 
-    let mode = transcode_mode.unwrap_or(MediaTranscodeMode::Direct);
+    let requested_mode = transcode_mode.unwrap_or(MediaTranscodeMode::Auto);
     let caps = tokio::task::spawn_blocking(detect_ffmpeg_capabilities)
         .await
         .unwrap_or(FfmpegCapabilities {
@@ -1175,16 +1275,65 @@ async fn push_local_media(
             is_hardware: false,
             cuda_full_pipeline: false,
             hdr_tonemap_filter: false,
+            hevc_encoder: None,
+            hevc_10bit: false,
+            vulkan_libplacebo: false,
+            vulkan_libplacebo_hevc: false,
         });
-    if mode != MediaTranscodeMode::Direct && !caps.available {
+    if !matches!(
+        requested_mode,
+        MediaTranscodeMode::Auto | MediaTranscodeMode::Direct
+    ) && !caps.available
+    {
         return Err("本机未检测到 ffmpeg，无法开启兼容转码（请安装 ffmpeg 或使用原画直推）".to_string());
     }
 
-    state.stop_all_sessions().await;
-
+    // 1. 前置校验本地文件与物理网卡，避免在无效路径/无网卡/PIN 弹窗时误杀当前正在播放的旧会话
+    if !Path::new(&video_path).is_file() {
+        return Err("所选本地视频文件不存在或无法读取".to_string());
+    }
     let pref = *state.preferred_lan_ip.lock().await;
     let lan_ip = pick_lan_ip_for_target(Some(dev.ip), pref)
         .ok_or_else(|| "未检测到可用的物理局域网网卡 IP".to_string())?;
+
+    // 2. 同设备影院换片/切模式优先原地复用健康 TCP 长连接（零踢连、零能力重扫、零断连误报、零 ffprobe 期 404 遮罩）
+    let mut reused_tv_conn = false;
+    let mut connected_tv: Option<Arc<TvStreamClient>> = None;
+    if dev.app_online || dev.has_tv_app {
+        let existing_same_tv = {
+            let guard = state.active_media.lock().await;
+            guard.as_ref().and_then(|m| match &m.transport {
+                MediaTransport::HeyoSyncTv { client }
+                    if client.tv_ip() == dev.ip && !client.is_closed() =>
+                {
+                    Some(client.clone())
+                }
+                _ => None,
+            })
+        };
+        if let Some(reused) = existing_same_tv {
+            reused_tv_conn = true;
+            connected_tv = Some(reused);
+        } else {
+            // 若当前正在实时画面投屏（可能连着同一台电视），先优雅停掉实时投屏释放音频与旧连接，杜绝建新连踢旧连误报断连
+            let has_live = { state.active_live.lock().await.is_some() };
+            if has_live {
+                state.stop_all_sessions().await;
+                state.emit_snapshot(&app).await;
+            }
+            match state.connect_or_wake_tv(&app, &dev, pin.as_deref()).await {
+                Ok(client) => connected_tv = Some(client),
+                Err(e) if e == "PIN_REQUIRED" || e.starts_with("PIN_WRONG:") => return Err(e),
+                Err(_) if dev.dlna_av_transport.is_some() => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    // 3. 若非同设备原地复用，此时正式停掉旧会话；同设备复用则保留旧影片继续播直至新服与 ffprobe 全部就绪后无缝切换！
+    if !reused_tv_conn {
+        state.stop_all_sessions().await;
+    }
 
     let (media_port, avoided) = pick_available_tcp_port(lan_ip, DLNA_MEDIA_PORT_RANGE);
     if avoided {
@@ -1197,19 +1346,36 @@ async fn push_local_media(
     let server = match MediaHttpServer::start(lan_ip, media_port).await {
         Ok(s) => s,
         Err(e) => {
+            if !reused_tv_conn {
+                if let Some(c) = connected_tv.take() {
+                    c.stop().await;
+                }
+                state.emit_snapshot(&app).await;
+            }
             let msg = format!("启动局域网媒体服务失败: {e}");
             state.record_failure("dlna-server", &msg).await;
             return Err(msg);
         }
     };
 
-    let handle = server
+    let handle = match server
         .register_video(
             Path::new(&video_path),
             subtitle_path.as_deref().map(Path::new),
         )
         .await
-        .map_err(|e| format!("读取本地视频文件失败: {e}"))?;
+    {
+        Ok(h) => h,
+        Err(e) => {
+            if !reused_tv_conn {
+                if let Some(c) = connected_tv.take() {
+                    c.stop().await;
+                }
+                state.emit_snapshot(&app).await;
+            }
+            return Err(format!("读取本地视频文件失败: {e}"));
+        }
+    };
 
     let probe = probe_media_file(Path::new(&video_path), handle.size_bytes).await;
     server
@@ -1219,42 +1385,85 @@ async fn push_local_media(
     let chosen_audio = audio_index.unwrap_or(0);
     let stream_rev = 1u32;
 
-    let (target_url, target_mime, target_size, encoder_label) = match mode {
-        MediaTranscodeMode::Direct => (
-            handle.video_url.clone(),
-            handle.mime,
-            handle.size_bytes,
-            "零转码原画直推".to_string(),
-        ),
-        MediaTranscodeMode::AudioCompat => (
-            server.transcode_url(&handle.video_token, mode, base_offset, chosen_audio, stream_rev),
+    // 4. 基于电视真实硬件画像 + 影片 FFprobe 元数据 + 本机 GPU 能力执行智能 4 级决策
+    let tv_caps = connected_tv.as_ref().map(|c| {
+        let ack = &c.hello_ack;
+        TvMediaCaps {
+            supports_hls: ack.supports_hls,
+            supports_hevc: ack.supports_hevc,
+            hevc_main10: ack.hevc_main10,
+            supports_hdr10: ack.supports_hdr10,
+            supports_dolby_vision: ack.supports_dolby_vision,
+            max_avc_width: ack.max_width.unwrap_or(1920),
+            max_avc_height: ack.max_height.unwrap_or(1080),
+            max_hevc_width: ack.hevc_max_width.unwrap_or(0),
+            max_hevc_height: ack.hevc_max_height.unwrap_or(0),
+            total_ram_mb: ack.total_ram_mb,
+            audio_codecs: ack.audio_ext.clone(),
+        }
+    });
+    let plan = decide_playback_plan(&probe, tv_caps.as_ref(), requested_mode, chosen_audio, &caps);
+    let effective_mode = plan.effective_mode;
+    let encoder_label = plan.label.clone();
+
+    // 5. 按决策协议组装推送地址与标准化 UTF-8 WebVTT 字幕（DirectStream 非 0 起点探测真实前向关键帧毫秒对齐字幕防抢跑）
+    let (target_url, target_mime, target_size) = match plan.protocol {
+        StreamProtocol::HttpRange => (handle.video_url.clone(), handle.mime, handle.size_bytes),
+        StreamProtocol::VodHls => {
+            match server
+                .create_hls_session(&handle.video_token, plan.clone(), chosen_audio, base_offset)
+                .await
+            {
+                Ok((master_url, _hls_sess)) => (master_url, "application/vnd.apple.mpegurl", 0),
+                Err(err) => {
+                    if !reused_tv_conn {
+                        if let Some(c) = connected_tv.take() {
+                            c.stop().await;
+                        }
+                        state.emit_snapshot(&app).await;
+                    }
+                    server.revoke(&handle).await;
+                    return Err(err);
+                }
+            }
+        }
+        StreamProtocol::LegacyTs => (
+            server.transcode_url(
+                &handle.video_token,
+                effective_mode,
+                base_offset,
+                chosen_audio,
+                stream_rev,
+            ),
             "video/mp2t",
             0,
-            "视频原画直通 + 320k AAC 音频".to_string(),
-        ),
-        MediaTranscodeMode::Compat1080p => (
-            server.transcode_url(&handle.video_token, mode, base_offset, chosen_audio, stream_rev),
-            "video/mp2t",
-            0,
-            if probe.is_hdr_pq_hlg && caps.hdr_tonemap_filter && caps.is_hardware {
-                format!("1080p HDR 色调映射硬编 ({})", caps.video_encoder)
-            } else if caps.cuda_full_pipeline && probe.width.is_some() {
-                "1080p 全 GPU 转码 (CUDA+NVENC)".to_string()
-            } else if caps.is_hardware {
-                format!("1080p 硬件转码 ({})", caps.video_encoder)
-            } else {
-                "1080p 软编转码 (libx264)".to_string()
-            },
         ),
     };
 
-    // 重要防死锁：实时兼容转码流严禁同时挂载独立静态外挂字幕文件，防止 ExoPlayer MergingMediaSource 时间轴互等卡死在 BUFFERING
-    let effective_sub_url = if mode == MediaTranscodeMode::Direct {
-        handle.subtitle_url.as_deref()
+    // HeyoSync TV 原画直推挂载标准化 UTF-8 WebVTT；DirectStream 挂载按真实前向关键帧毫秒平移的 WebVTT；VodHls 由 master.m3u8 声明全量字幕
+    let tv_sub_url_owned: Option<String> = if plan.protocol == StreamProtocol::HttpRange {
+        handle
+            .subtitle_vtt_url
+            .clone()
+            .or_else(|| handle.subtitle_url.clone())
+    } else if plan.protocol == StreamProtocol::LegacyTs && plan.tier == PlaybackTier::DirectStream {
+        if let Some(st) = handle.subtitle_token.as_deref() {
+            let kf_ms = if base_offset > 0 {
+                probe_keyframe_ms_before(Path::new(&video_path), base_offset)
+                    .await
+                    .unwrap_or_else(|| base_offset.saturating_mul(1000))
+            } else {
+                0
+            };
+            Some(server.subtitle_vtt_url_with_offset_ms(st, kf_ms))
+        } else {
+            None
+        }
     } else {
         None
     };
-    let effective_sub_pair = if mode == MediaTranscodeMode::Direct {
+    let tv_sub_url = tv_sub_url_owned.as_deref();
+    let dlna_sub_pair = if plan.protocol == StreamProtocol::HttpRange {
         match (&handle.subtitle_url, &handle.subtitle_ext) {
             (Some(u), Some(ext)) => Some((u.as_str(), ext.as_str())),
             _ => None,
@@ -1263,57 +1472,48 @@ async fn push_local_media(
         None
     };
 
-    // 优先走 HeyoSync TV 原生 Media3 增强端，否则无缝回退免装 DLNA
-    let transport = if dev.app_online || dev.has_tv_app {
-        match state.connect_or_wake_tv(&app, &dev, pin.as_deref()).await {
-            Ok(client) => {
-                if let Err(err) = client
-                    .push_direct_media(&target_url, effective_sub_url, &handle.title)
-                    .await
-                {
-                    server.revoke(&handle).await;
-                    return Err(format!("推送至 HeyoSync TV 失败: {err}"));
-                }
-                MediaTransport::HeyoSyncTv { client }
+    // 6. 推送给 HeyoSync TV 增强端或回退免装 DLNA
+    let transport = if let Some(client) = connected_tv.take() {
+        let start_ms = if plan.protocol == StreamProtocol::LegacyTs {
+            0
+        } else {
+            base_offset.saturating_mul(1000)
+        };
+        if let Err(err) = client
+            .push_direct_media_at(&target_url, tv_sub_url, &handle.title, start_ms)
+            .await
+        {
+            if !reused_tv_conn {
+                client.stop().await;
+                state.emit_snapshot(&app).await;
             }
-            Err(e) if e == "PIN_REQUIRED" || e.starts_with("PIN_WRONG:") => {
-                server.revoke(&handle).await;
-                return Err(e);
-            }
-            Err(_) if dev.dlna_av_transport.is_some() => {
-                let av_url = dev.dlna_av_transport.clone().unwrap();
-                if let Err(err) = state
-                    .dlna_client
-                    .play_media(
-                        &av_url,
-                        &target_url,
-                        &handle.title,
-                        target_mime,
-                        target_size,
-                        effective_sub_pair,
-                    )
-                    .await
-                {
-                    server.revoke(&handle).await;
-                    return Err(format!("推送至电视失败: {err}"));
-                }
-                MediaTransport::Dlna {
-                    av_transport_url: av_url,
-                    rendering_control_url: dev.dlna_rendering_ctrl,
-                }
-            }
-            Err(e) => {
-                server.revoke(&handle).await;
-                return Err(e);
-            }
+            server.revoke(&handle).await;
+            return Err(format!("推送至 HeyoSync TV 失败: {err}"));
         }
+        // 旧版 TV v0.1.7 (version_code < 9) 忽略 MEDIA_PUSH.start_ms：HttpRange 非 0 续播时延迟补发 seek 兼容
+        if client.hello_ack.version_code < 9
+            && plan.protocol == StreamProtocol::HttpRange
+            && base_offset > 0
+        {
+            let legacy_client = client.clone();
+            let seek_sec = base_offset;
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                let _ = legacy_client
+                    .send_media_cmd("seek", Some(seek_sec.to_string()))
+                    .await;
+            });
+        }
+        MediaTransport::HeyoSyncTv { client }
     } else {
-        let av_url = dev.dlna_av_transport.clone().ok_or_else(|| {
-            format!(
+        let Some(av_url) = dev.dlna_av_transport.clone() else {
+            server.revoke(&handle).await;
+            state.emit_snapshot(&app).await;
+            return Err(format!(
                 "「{}」未发现 DLNA 或 HeyoSync TV 服务，请重新扫描或使用 ADB 远程装端",
                 dev.name
-            )
-        })?;
+            ));
+        };
         if let Err(err) = state
             .dlna_client
             .play_media(
@@ -1322,17 +1522,58 @@ async fn push_local_media(
                 &handle.title,
                 target_mime,
                 target_size,
-                effective_sub_pair,
+                dlna_sub_pair,
             )
             .await
         {
             server.revoke(&handle).await;
+            state.emit_snapshot(&app).await;
             return Err(format!("推送至电视失败: {err}"));
+        }
+        // 免装 DLNA 模式从兼容转码切回原画且带续播点时，延迟 1s 补发 Seek 对齐原位置
+        if plan.protocol == StreamProtocol::HttpRange && base_offset > 0 {
+            let dlna = state.dlna_client.clone();
+            let av_for_seek = av_url.clone();
+            let seek_sec = base_offset;
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+                let _ = dlna.seek_seconds(&av_for_seek, seek_sec).await;
+            });
         }
         MediaTransport::Dlna {
             av_transport_url: av_url,
             rendering_control_url: dev.dlna_rendering_ctrl,
         }
+    };
+
+    // 若为同设备长连接无缝复用：新片已在电视端切流成功，此时再优雅落盘旧断点并释放旧本地媒体服（不关复用连接！）
+    let prev_reused_media = if reused_tv_conn {
+        state.active_media.lock().await.take()
+    } else {
+        None
+    };
+    if let Some(old_media) = prev_reused_media {
+        if old_media.last_known_pos_sec > 0 {
+            let vp = old_media.video_path.clone();
+            let sz = old_media.handle.size_bytes;
+            let pos = old_media.last_known_pos_sec;
+            let dur = old_media.probe.duration_sec;
+            let _ = tokio::task::spawn_blocking(move || {
+                resume::save_resume_position(&vp, sz, pos, dur);
+            })
+            .await;
+        }
+        old_media.server.revoke(&old_media.handle).await;
+    }
+
+    let resume_sec = if base_offset == 0 {
+        let vp = video_path.clone();
+        let sz = handle.size_bytes;
+        tokio::task::spawn_blocking(move || resume::load_resume_position(&vp, sz))
+            .await
+            .unwrap_or(None)
+    } else {
+        None
     };
 
     let session = ActiveMediaSession {
@@ -1341,12 +1582,24 @@ async fn push_local_media(
         handle,
         transport,
         server,
-        mode,
+        requested_mode,
+        mode: effective_mode,
+        plan,
+        play_url: target_url,
         encoder_label,
         probe,
         audio_index: chosen_audio,
         base_offset_sec: base_offset,
         stream_rev,
+        resume_sec,
+        last_known_pos_sec: base_offset,
+        seek_hold_until: if base_offset > 0 {
+            Some(Instant::now() + Duration::from_millis(1600))
+        } else {
+            None
+        },
+        seek_hold_target_sec: base_offset,
+        last_resume_save_ts: Instant::now(),
         last_bytes_sent: 0,
         last_speed_ts: Instant::now(),
         last_speed_mbs: 0.0,
@@ -1384,8 +1637,47 @@ async fn control_media(
         .as_mut()
         .ok_or_else(|| "当前没有正在播放的直推影片".to_string())?;
 
-    // 兼容转码模式下，拖动进度条与切换音轨通过重定位 FFmpeg 流式 URL 实现秒级无损跳转
-    if session.mode != MediaTranscodeMode::Direct
+    // A. 点播 fMP4 HLS 模式：seek / speed / sub_track 均由电视 ExoPlayer 原生秒跳，仅切音轨需重建单音轨 HLS 会话并无感续播
+    if session.plan.protocol == StreamProtocol::VodHls && req.action == "audio_track" {
+        let idx = req.value.unwrap_or(0) as usize;
+        let mut cur_sec = session.last_known_pos_sec;
+        if let MediaTransport::HeyoSyncTv { ref client } = session.transport {
+            if let Some(tel) = client.latest_telemetry().await {
+                let pb = tel
+                    .get("playback_state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let pos_s = tel.get("position_ms").and_then(|v| v.as_u64()).unwrap_or(0) / 1000;
+                // 仅当电视处于稳定播放/暂停态且进度 > 0 时更新，防止连按切音轨读到 BUFFERING 的 0 归零
+                if matches!(pb, "PLAYING" | "PAUSED") && pos_s > 0 {
+                    cur_sec = pos_s;
+                }
+            }
+            let clamped = clamp_transcode_seek_sec(cur_sec, session.probe.duration_sec);
+            let (next_master, _sess) = session
+                .server
+                .create_hls_session(
+                    &session.handle.video_token,
+                    session.plan.clone(),
+                    idx,
+                    clamped,
+                )
+                .await?;
+            session.audio_index = idx;
+            session.play_url = next_master.clone();
+            session.last_known_pos_sec = clamped;
+            session.seek_hold_until = Some(Instant::now() + Duration::from_millis(1600));
+            session.seek_hold_target_sec = clamped;
+            client
+                .push_direct_media_at(&next_master, None, &session.handle.title, clamped * 1000)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
+
+    // B. 实时重封装流模式（DirectStream 无损直通 / 免装 DLNA / 旧版 TV v0.1.7）：拖动与切音轨通过服务端重定位并同步偏移字幕
+    if session.plan.protocol == StreamProtocol::LegacyTs
         && matches!(req.action.as_str(), "seek" | "audio_track")
     {
         if req.action == "seek" {
@@ -1393,14 +1685,19 @@ async fn control_media(
             session.base_offset_sec = clamp_transcode_seek_sec(sec, session.probe.duration_sec);
         } else if req.action == "audio_track" {
             let idx = req.value.unwrap_or(0) as usize;
-            // 无论 HeyoSync TV 还是免装 DLNA，切音轨前均读取当前真实进度秒数无缝续播并做片尾安全钳制
-            let mut next_offset = session.base_offset_sec;
+            let mut next_offset = session.last_known_pos_sec.max(session.base_offset_sec);
             match &session.transport {
                 MediaTransport::HeyoSyncTv { client } => {
                     if let Some(tel) = client.latest_telemetry().await {
+                        let pb = tel
+                            .get("playback_state")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
                         let pos_sec =
                             tel.get("position_ms").and_then(|v| v.as_u64()).unwrap_or(0) / 1000;
-                        next_offset = next_offset.saturating_add(pos_sec);
+                        if matches!(pb, "PLAYING" | "PAUSED") && pos_sec > 0 {
+                            next_offset = session.base_offset_sec.saturating_add(pos_sec);
+                        }
                     }
                 }
                 MediaTransport::Dlna {
@@ -1411,7 +1708,9 @@ async fn control_media(
                         .get_position_info(av_transport_url, None)
                         .await
                     {
-                        next_offset = next_offset.saturating_add(info.rel_time_sec);
+                        if info.rel_time_sec > 0 {
+                            next_offset = session.base_offset_sec.saturating_add(info.rel_time_sec);
+                        }
                     }
                 }
             }
@@ -1420,6 +1719,9 @@ async fn control_media(
             session.audio_index = idx;
         }
         session.stream_rev = session.stream_rev.saturating_add(1);
+        session.last_known_pos_sec = session.base_offset_sec;
+        session.seek_hold_until = Some(Instant::now() + Duration::from_millis(1600));
+        session.seek_hold_target_sec = session.base_offset_sec;
         let next_url = session.server.transcode_url(
             &session.handle.video_token,
             session.mode,
@@ -1427,10 +1729,27 @@ async fn control_media(
             session.audio_index,
             session.stream_rev,
         );
+        let shifted_sub_url = if session.plan.tier == PlaybackTier::DirectStream {
+            if let Some(st) = session.handle.subtitle_token.as_deref() {
+                let kf_ms = if session.base_offset_sec > 0 {
+                    probe_keyframe_ms_before(Path::new(&session.video_path), session.base_offset_sec)
+                        .await
+                        .unwrap_or_else(|| session.base_offset_sec.saturating_mul(1000))
+                } else {
+                    0
+                };
+                Some(session.server.subtitle_vtt_url_with_offset_ms(st, kf_ms))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        session.play_url = next_url.clone();
         match &session.transport {
             MediaTransport::HeyoSyncTv { client } => {
                 client
-                    .push_direct_media(&next_url, None, &session.handle.title)
+                    .push_direct_media(&next_url, shifted_sub_url.as_deref(), &session.handle.title)
                     .await
                     .map_err(|e| e.to_string())?;
             }
@@ -1456,6 +1775,13 @@ async fn control_media(
 
     if req.action == "audio_track" {
         session.audio_index = req.value.unwrap_or(0) as usize;
+    }
+    if req.action == "seek" {
+        if let Some(sec) = req.value {
+            session.last_known_pos_sec = sec;
+            session.seek_hold_until = Some(Instant::now() + Duration::from_millis(1500));
+            session.seek_hold_target_sec = sec;
+        }
     }
 
     match &session.transport {
@@ -1527,17 +1853,47 @@ async fn get_media_position(state: State<'_, BackendState>) -> Result<MediaPosit
     }
     let speed_mbs = (session.last_speed_mbs * 10.0).round() / 10.0;
     let mode = session.mode;
-    let offset_sec = if mode == MediaTranscodeMode::Direct {
-        0
-    } else {
+    // 仅老式无定长 LegacyTs 需要叠加 base_offset_sec；原画 HttpRange 与点播 VodHls 均由电视端汇报绝对进度
+    let offset_sec = if session.plan.protocol == StreamProtocol::LegacyTs {
         session.base_offset_sec
+    } else {
+        0
     };
     let probed_dur = session.probe.duration_sec;
     let selected_audio = session.audio_index;
 
-    match &session.transport {
+    let parse_tv_tracks = |tel: &serde_json::Value, key: &str| -> Vec<TvTrackInfo> {
+        tel.get(key)
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let index = item.get("index")?.as_i64()? as i32;
+                        let label = item
+                            .get("label")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Track")
+                            .to_string();
+                        let selected = item
+                            .get("selected")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        Some(TvTrackInfo {
+                            index,
+                            label,
+                            selected,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let mut has_live_telemetry = false;
+    let mut dto = match &session.transport {
         MediaTransport::HeyoSyncTv { client } => {
             if let Some(tel) = client.latest_telemetry().await {
+                has_live_telemetry = true;
                 let pos_sec = tel.get("position_ms").and_then(|v| v.as_u64()).unwrap_or(0) / 1000;
                 let dur_sec = tel.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0) / 1000;
                 let playing = tel.get("playing").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1561,7 +1917,9 @@ async fn get_media_position(state: State<'_, BackendState>) -> Result<MediaPosit
                     .get("player_error")
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
-                return Ok(MediaPositionDto {
+                let tv_sub_tracks = parse_tv_tracks(&tel, "sub_tracks");
+                let tv_audio_tracks = parse_tv_tracks(&tel, "audio_tracks");
+                MediaPositionDto {
                     rel_time_sec: offset_sec.saturating_add(pos_sec),
                     duration_sec: if dur_sec > 0 { dur_sec } else { probed_dur },
                     transport_state: pb_state,
@@ -1573,21 +1931,26 @@ async fn get_media_position(state: State<'_, BackendState>) -> Result<MediaPosit
                     active_streams: xfer.active_streams,
                     transcode_mode: mode,
                     selected_audio_index: selected_audio,
-                });
+                    tv_sub_tracks,
+                    tv_audio_tracks,
+                }
+            } else {
+                MediaPositionDto {
+                    rel_time_sec: session.last_known_pos_sec,
+                    duration_sec: probed_dur,
+                    transport_state: "BUFFERING".to_string(),
+                    volume: Some(100),
+                    buffered_pct: 0,
+                    player_error: None,
+                    speed_mbs,
+                    total_sent_bytes: xfer.bytes_sent,
+                    active_streams: xfer.active_streams,
+                    transcode_mode: mode,
+                    selected_audio_index: selected_audio,
+                    tv_sub_tracks: Vec::new(),
+                    tv_audio_tracks: Vec::new(),
+                }
             }
-            Ok(MediaPositionDto {
-                rel_time_sec: offset_sec,
-                duration_sec: probed_dur,
-                transport_state: "BUFFERING".to_string(),
-                volume: Some(100),
-                buffered_pct: 0,
-                player_error: None,
-                speed_mbs,
-                total_sent_bytes: xfer.bytes_sent,
-                active_streams: xfer.active_streams,
-                transcode_mode: mode,
-                selected_audio_index: selected_audio,
-            })
         }
         MediaTransport::Dlna {
             av_transport_url,
@@ -1598,7 +1961,8 @@ async fn get_media_position(state: State<'_, BackendState>) -> Result<MediaPosit
                 .get_position_info(av_transport_url, rendering_control_url.as_deref())
                 .await
                 .map_err(|e| e.to_string())?;
-            Ok(MediaPositionDto {
+            has_live_telemetry = true;
+            MediaPositionDto {
                 rel_time_sec: offset_sec.saturating_add(info.rel_time_sec),
                 duration_sec: if info.duration_sec > 0 {
                     info.duration_sec
@@ -1614,9 +1978,47 @@ async fn get_media_position(state: State<'_, BackendState>) -> Result<MediaPosit
                 active_streams: xfer.active_streams,
                 transcode_mode: mode,
                 selected_audio_index: selected_audio,
-            })
+                tv_sub_tracks: Vec::new(),
+                tv_audio_tracks: Vec::new(),
+            }
+        }
+    };
+
+    // 拖动进度条 / 切音轨后的 1.6s 保护窗口内抑制滞后遥测回弹；
+    // 仅在收到真实非 BUFFERING 遥测并命中目标区间后才提前解除，绝不被 latest_telemetry==None 占位分支自毁！
+    if let Some(hold_until) = session.seek_hold_until {
+        if Instant::now() < hold_until {
+            if dto.rel_time_sec.abs_diff(session.seek_hold_target_sec) > 3 {
+                dto.rel_time_sec = session.seek_hold_target_sec;
+            } else if has_live_telemetry && !dto.transport_state.eq_ignore_ascii_case("BUFFERING") {
+                session.seek_hold_until = None;
+            }
+        } else {
+            session.seek_hold_until = None;
         }
     }
+
+    let mut pending_resume_save: Option<(String, u64, u64, u64)> = None;
+    if dto.rel_time_sec > 0 {
+        session.last_known_pos_sec = dto.rel_time_sec;
+        if session.last_resume_save_ts.elapsed() >= Duration::from_secs(15) {
+            session.last_resume_save_ts = Instant::now();
+            pending_resume_save = Some((
+                session.video_path.clone(),
+                session.handle.size_bytes,
+                dto.rel_time_sec,
+                dto.duration_sec,
+            ));
+        }
+    }
+    // 先释放 active_media 锁再在阻塞线程池写断点，避免磁盘抖动卡死异步播控
+    drop(guard);
+    if let Some((vp, sz, pos, dur)) = pending_resume_save {
+        tokio::task::spawn_blocking(move || {
+            resume::save_resume_position(&vp, sz, pos, dur);
+        });
+    }
+    Ok(dto)
 }
 
 #[tauri::command]
@@ -1917,11 +2319,11 @@ pub fn run() {
                         continue;
                     }
 
-                    // 后台常驻响应电视遥控器在兼容转码模式下发来的左右键快进/后退请求（即使桌面窗口已销毁进托盘同样生效！）
+                    // 后台常驻响应电视遥控器在老式无定长兼容转码模式下发来的左右键快进/后退请求（HLS 与原画由电视端原生秒跳）
                     {
                         let mut m_guard = state.active_media.lock().await;
                         if let Some(session) = m_guard.as_mut() {
-                            if session.mode != MediaTranscodeMode::Direct {
+                            if session.plan.protocol == StreamProtocol::LegacyTs {
                                 if let MediaTransport::HeyoSyncTv { ref client } = session.transport {
                                     let delta = client.take_pending_seek_delta();
                                     if delta != 0 {
@@ -1938,6 +2340,10 @@ pub fn run() {
                                             session.probe.duration_sec,
                                         );
                                         session.stream_rev = session.stream_rev.saturating_add(1);
+                                        session.last_known_pos_sec = session.base_offset_sec;
+                                        session.seek_hold_until =
+                                            Some(Instant::now() + Duration::from_millis(1600));
+                                        session.seek_hold_target_sec = session.base_offset_sec;
                                         let next_url = session.server.transcode_url(
                                             &session.handle.video_token,
                                             session.mode,
@@ -1945,8 +2351,42 @@ pub fn run() {
                                             session.audio_index,
                                             session.stream_rev,
                                         );
+                                        let shifted_sub = if session.plan.tier
+                                            == PlaybackTier::DirectStream
+                                        {
+                                            if let Some(st) =
+                                                session.handle.subtitle_token.as_deref()
+                                            {
+                                                let kf_ms = if session.base_offset_sec > 0 {
+                                                    probe_keyframe_ms_before(
+                                                        Path::new(&session.video_path),
+                                                        session.base_offset_sec,
+                                                    )
+                                                    .await
+                                                    .unwrap_or_else(|| {
+                                                        session.base_offset_sec.saturating_mul(1000)
+                                                    })
+                                                } else {
+                                                    0
+                                                };
+                                                Some(
+                                                    session
+                                                        .server
+                                                        .subtitle_vtt_url_with_offset_ms(st, kf_ms),
+                                                )
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        session.play_url = next_url.clone();
                                         let _ = client
-                                            .push_direct_media(&next_url, None, &session.handle.title)
+                                            .push_direct_media(
+                                                &next_url,
+                                                shifted_sub.as_deref(),
+                                                &session.handle.title,
+                                            )
                                             .await;
                                     }
                                 }

@@ -7,12 +7,13 @@ use bytes::Bytes;
 use heyosync_core::append_log_line;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
-use tokio::process::{Child, ChildStdout, Command as TokioCommand};
+use tokio::process::{Child, ChildStderr, ChildStdout, Command as TokioCommand};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -21,30 +22,47 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "kebab-case")]
 pub enum MediaTranscodeMode {
-    /// 零转码原画直推（默认，0 CPU/GPU 占用）
+    /// 智能 4 级自动决策（默认：按电视硬件画像与片源参数自动匹配最优通路）
     #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    /// 零转码原画直推（0 CPU/GPU 占用）
+    #[serde(rename = "direct")]
     Direct,
-    /// 极速音频兼容：视频无损 copy 直通，仅将 TrueHD/DTS/AC3 实时转 AAC
+    /// 无损视频直通，仅将不兼容音轨实时转为 320k AAC
+    #[serde(rename = "audio-compat", alias = "audio_compat")]
     AudioCompat,
-    /// 老电视流畅画质：硬件实时转码为 <=1080p 8-bit H.264 + AAC (8~12 Mbps)
+    /// 4K HEVC GPU 智能压码（保留原生 4K 画质，适合支持 4K HEVC 硬解的电视）
+    #[serde(rename = "compat-4k", alias = "compat4k", alias = "compat_4k")]
+    Compat4k,
+    /// 老电视流畅画质：GPU 硬件实时转码为 <=1080p 8-bit H.264 + AAC (10~12 Mbps)
+    #[serde(
+        rename = "compat-1080p",
+        alias = "compat1080p",
+        alias = "compat_1080p",
+        alias = "compat"
+    )]
     Compat1080p,
 }
 
 impl MediaTranscodeMode {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Direct => "direct",
             Self::AudioCompat => "audio-compat",
+            Self::Compat4k => "compat-4k",
             Self::Compat1080p => "compat-1080p",
         }
     }
 
     pub fn from_str_opt(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Self::Auto,
             "audio-compat" | "audio_compat" => Self::AudioCompat,
-            "compat-1080p" | "compat_1080p" | "compat" => Self::Compat1080p,
+            "compat-4k" | "compat4k" | "compat_4k" => Self::Compat4k,
+            "compat-1080p" | "compat1080p" | "compat_1080p" | "compat" => Self::Compat1080p,
             _ => Self::Direct,
         }
     }
@@ -52,6 +70,8 @@ impl MediaTranscodeMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranscodeBackend {
+    /// Vulkan 全 GPU libplacebo 色调映射（支持 HDR10 / HLG / 杜比视界 Profile 5）+ 硬件编码
+    VulkanPlaceboHw,
     /// 全 GPU 零拷贝管线：CUDA 硬解 -> scale_cuda(format=nv12) -> h264_nvenc（实测 4K10bit > 11x 实时倍速）
     CudaFull,
     /// 混合自适应管线：`-hwaccel auto` + `fast_bilinear` + 硬件编码器（遇特殊流自动退软解不崩溃，实测 > 4x 倍速）
@@ -71,6 +91,14 @@ pub struct FfmpegCapabilities {
     pub cuda_full_pipeline: bool,
     #[serde(default)]
     pub hdr_tonemap_filter: bool,
+    #[serde(default)]
+    pub hevc_encoder: Option<String>,
+    #[serde(default)]
+    pub hevc_10bit: bool,
+    #[serde(default)]
+    pub vulkan_libplacebo: bool,
+    #[serde(default)]
+    pub vulkan_libplacebo_hevc: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,11 +111,33 @@ pub struct ProbedAudioTrack {
     pub high_risk: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbedSubtitleTrack {
+    /// 相对字幕流序号（`0:s:{sub_index}`）
+    pub sub_index: usize,
+    /// 容器全局流序号
+    pub stream_index: usize,
+    pub codec: String,
+    pub language: String,
+    pub title: String,
+    pub label: String,
+    /// true = 文本字幕（SRT/ASS/SSA/WebVTT/mov_text），可毫秒级抽取为 WebVTT；false = PGS/VobSub 图形字幕
+    pub is_text: bool,
+    pub is_default: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaProbeInfo {
     pub duration_sec: u64,
     pub bitrate_mbps: Option<f32>,
+    #[serde(default)]
+    pub video_bitrate_mbps: Option<f32>,
+    #[serde(default)]
+    pub container_format: String,
+    #[serde(default)]
+    pub fps: Option<f32>,
     pub video_codec: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -99,18 +149,103 @@ pub struct MediaProbeInfo {
     #[serde(default)]
     pub is_dv_profile5: bool,
     pub audio_tracks: Vec<ProbedAudioTrack>,
+    #[serde(default)]
+    pub subtitle_tracks: Vec<ProbedSubtitleTrack>,
     pub recommend_compat: bool,
     pub recommend_mode: Option<MediaTranscodeMode>,
     pub recommend_reason: Option<String>,
 }
 
-/// 传递给实时转码引擎的源媒体色彩与多声道元数据
+/// 传递给实时转码与点播 HLS 切片引擎的源媒体色彩、音轨与字幕元数据
 #[derive(Debug, Clone, Default)]
 pub struct TranscodeMediaMeta {
+    pub duration_sec: u64,
+    pub file_size_bytes: u64,
+    pub fps: Option<f32>,
+    pub video_codec: Option<String>,
     pub src_dims: Option<(u32, u32)>,
     pub is_hdr_pq_hlg: bool,
     pub is_hlg: bool,
+    pub is_dv_profile5: bool,
     pub audio_track_channels: Vec<u32>,
+    pub subtitle_tracks: Vec<ProbedSubtitleTrack>,
+}
+
+/// 异步环形排空 FFmpeg `stderr`：在 `spawn()` 后立刻接管，彻底消除 Windows 4KB 匿名管道缓冲满导致的死锁，
+/// 且以 2048 字节环形缓冲保留尾部诊断主干（绝不整段 `clear()` 丢日志）
+pub(crate) struct StderrRingDrain {
+    buf: Arc<StdMutex<VecDeque<u8>>>,
+}
+
+impl StderrRingDrain {
+    const CAP: usize = 2048;
+
+    pub fn spawn(stderr: Option<ChildStderr>, log_module: Option<(&'static str, String)>) -> Self {
+        let buf = Arc::new(StdMutex::new(VecDeque::with_capacity(Self::CAP)));
+        if let Some(mut pipe) = stderr {
+            let shared = buf.clone();
+            tokio::spawn(async move {
+                let mut chunk = [0u8; 1024];
+                while let Ok(n) = pipe.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut guard) = shared.lock() {
+                        push_ring_bytes(&mut guard, &chunk[..n], Self::CAP);
+                    }
+                }
+                if let Some((module, label)) = log_module {
+                    let text = shared
+                        .lock()
+                        .ok()
+                        .map(|g| {
+                            let bytes: Vec<u8> = g.iter().copied().collect();
+                            String::from_utf8_lossy(&bytes).trim().to_string()
+                        })
+                        .unwrap_or_default();
+                    if !text.is_empty() {
+                        append_log_line("WARN", module, &format!("FFmpeg ({label}) 提示: {text}"));
+                    }
+                }
+            });
+        }
+        Self { buf }
+    }
+
+    pub fn tail_string(&self, max_chars: usize) -> String {
+        let raw = self
+            .buf
+            .lock()
+            .ok()
+            .map(|g| {
+                let bytes: Vec<u8> = g.iter().copied().collect();
+                String::from_utf8_lossy(&bytes).trim().to_string()
+            })
+            .unwrap_or_default();
+        if raw.is_empty() {
+            return raw;
+        }
+        raw.chars()
+            .rev()
+            .take(max_chars)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect()
+    }
+}
+
+pub(crate) fn push_ring_bytes(ring: &mut VecDeque<u8>, data: &[u8], cap: usize) {
+    if data.len() >= cap {
+        ring.clear();
+        ring.extend(&data[data.len() - cap..]);
+        return;
+    }
+    let overflow = ring.len().saturating_add(data.len()).saturating_sub(cap);
+    if overflow > 0 {
+        ring.drain(..overflow);
+    }
+    ring.extend(data);
 }
 
 static CACHED_CAPS: OnceLock<FfmpegCapabilities> = OnceLock::new();
@@ -160,6 +295,10 @@ fn detect_ffmpeg_uncached() -> FfmpegCapabilities {
             is_hardware: false,
             cuda_full_pipeline: false,
             hdr_tonemap_filter: false,
+            hevc_encoder: None,
+            hevc_10bit: false,
+            vulkan_libplacebo: false,
+            vulkan_libplacebo_hevc: false,
         };
     };
     let ffprobe_path = find_binary(fp_name).or_else(|| {
@@ -177,8 +316,23 @@ fn detect_ffmpeg_uncached() -> FfmpegCapabilities {
         }
     }
 
+    let mut hevc_encoder = None;
+    for hw in ["hevc_nvenc", "hevc_qsv", "hevc_amf"] {
+        if probe_encoder_works(&ffmpeg_path, hw) {
+            hevc_encoder = Some(hw.to_string());
+            break;
+        }
+    }
+
+    let hevc_10bit = hevc_encoder
+        .as_deref()
+        .is_some_and(|enc| probe_hevc_10bit_works(&ffmpeg_path, enc));
     let cuda_full_pipeline =
         chosen.0 == "h264_nvenc" && probe_cuda_10bit_scale_works(&ffmpeg_path);
+    let vulkan_libplacebo = chosen.1 && probe_vulkan_libplacebo_works(&ffmpeg_path, &chosen.0);
+    let vulkan_libplacebo_hevc = hevc_encoder
+        .as_deref()
+        .is_some_and(|enc| probe_vulkan_libplacebo_works(&ffmpeg_path, enc));
     let hdr_tonemap_filter = probe_hdr_tonemap_works(&ffmpeg_path);
 
     FfmpegCapabilities {
@@ -189,10 +343,14 @@ fn detect_ffmpeg_uncached() -> FfmpegCapabilities {
         is_hardware: chosen.1,
         cuda_full_pipeline,
         hdr_tonemap_filter,
+        hevc_encoder,
+        hevc_10bit,
+        vulkan_libplacebo,
+        vulkan_libplacebo_hevc,
     }
 }
 
-fn probe_encoder_works(ffmpeg_path: &Path, encoder: &str) -> bool {
+fn probe_hevc_10bit_works(ffmpeg_path: &Path, encoder: &str) -> bool {
     let mut cmd = StdCommand::new(ffmpeg_path);
     cmd.args([
         "-hide_banner",
@@ -205,7 +363,78 @@ fn probe_encoder_works(ffmpeg_path: &Path, encoder: &str) -> bool {
         "-frames:v",
         "1",
         "-pix_fmt",
-        "yuv420p",
+        "p010le",
+        "-c:v",
+        encoder,
+        "-profile:v",
+        "main10",
+        "-f",
+        "null",
+        "-",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.status().is_ok_and(|s| s.success())
+}
+
+/// 实测 Vulkan `libplacebo` 全 GPU HDR->SDR（兼容 HDR10 / HLG / 杜比视界 Profile 5）色调映射滤镜链，
+/// 直接复用运行时 `build_vulkan_placebo_vf` 确保探测参数与实际推流 100% 同源（防 FFmpeg 6.x 假阳性）
+fn probe_vulkan_libplacebo_works(ffmpeg_path: &Path, encoder: &str) -> bool {
+    let vf = format!("format=p010le,{}", build_vulkan_placebo_vf(Some((160, 90))));
+    let mut cmd = StdCommand::new(ffmpeg_path);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-init_hw_device",
+        "vulkan=vk",
+        "-filter_hw_device",
+        "vk",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=320x180:d=0.04",
+        "-frames:v",
+        "1",
+        "-vf",
+        &vf,
+        "-c:v",
+        encoder,
+        "-f",
+        "null",
+        "-",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.status().is_ok_and(|s| s.success())
+}
+
+fn probe_encoder_works(ffmpeg_path: &Path, encoder: &str) -> bool {
+    // QSV/NVENC/AMF 硬件编码原生支持 nv12（实测 h264_qsv/hevc_qsv 不支持 yuv420p）
+    let pix_fmt = if encoder == "libx264" {
+        "yuv420p"
+    } else {
+        "nv12"
+    };
+    let mut cmd = StdCommand::new(ffmpeg_path);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=320x240:d=0.04",
+        "-frames:v",
+        "1",
+        "-pix_fmt",
+        pix_fmt,
         "-c:v",
         encoder,
         "-f",
@@ -254,7 +483,9 @@ fn probe_cuda_10bit_scale_works(ffmpeg_path: &Path) -> bool {
 }
 
 /// 实测本机 FFmpeg 是否内置了 `libzimg (zscale)` + `tonemap=hable` HDR->SDR 色调映射滤镜链
+/// 显式指定 `rin=tv:p=bt709:m=gbr` 避免 FFmpeg 7+ `libzimg` 报 `code 3074: no path between colorspaces`
 fn probe_hdr_tonemap_works(ffmpeg_path: &Path) -> bool {
+    let vf = build_software_or_hybrid_vf_ext(None, true, true, false, "yuv420p");
     let mut cmd = StdCommand::new(ffmpeg_path);
     cmd.args([
         "-hide_banner",
@@ -267,7 +498,7 @@ fn probe_hdr_tonemap_works(ffmpeg_path: &Path) -> bool {
         "-frames:v",
         "1",
         "-vf",
-        "zscale=tin=smpte2084:min=bt2020nc:pin=bt2020:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p",
+        &vf,
         "-f",
         "null",
         "-",
@@ -280,21 +511,92 @@ fn probe_hdr_tonemap_works(ffmpeg_path: &Path) -> bool {
     cmd.status().is_ok_and(|s| s.success())
 }
 
-/// 按源分辨率等比计算不超过 1920x1080 的偶数目标宽高（供 `scale_cuda=W:H` 精确使用）
-pub fn compute_target_1080p_dims(src_dims: Option<(u32, u32)>) -> Option<(u32, u32)> {
-    let (sw, sh) = src_dims?;
-    if sw < 2 || sh < 2 {
+/// 毫秒级局部探测 `<= target_sec` 之前最近一个视频关键帧的实际时间戳（毫秒），
+/// 供 `DirectStream`（`-noaccurate_seek -c:v copy`）精确对齐外挂 WebVTT 字幕，避免字幕抢跑 1~10 秒
+pub async fn probe_keyframe_ms_before(video_path: &Path, target_sec: u64) -> Option<u64> {
+    if target_sec == 0 {
+        return Some(0);
+    }
+    let caps = tokio::task::spawn_blocking(detect_ffmpeg_capabilities)
+        .await
+        .unwrap_or_else(|_| detect_ffmpeg_capabilities());
+    let fp = caps.ffprobe_path?;
+    let win_start = target_sec.saturating_sub(15);
+    let interval = format!("{win_start}%+16");
+    let mut cmd = TokioCommand::new(fp);
+    cmd.args([
+        "-v",
+        "quiet",
+        "-select_streams",
+        "v:0",
+        "-skip_frame",
+        "nokey",
+        "-read_intervals",
+        &interval,
+        "-show_entries",
+        "packet=pts_time",
+        "-of",
+        "csv=p=0",
+    ])
+    .arg(video_path)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let out = tokio::time::timeout(Duration::from_millis(1800), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
         return None;
     }
-    let scale = (1920.0 / sw as f64).min(1080.0 / sh as f64).min(1.0);
+    let target_ms = target_sec.saturating_mul(1000);
+    let mut best_ms: Option<u64> = None;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let token = line.trim().trim_end_matches(',');
+        if let Ok(sec) = token.parse::<f64>() {
+            if sec.is_finite() && sec >= 0.0 {
+                let ms = (sec * 1000.0).round() as u64;
+                if ms <= target_ms.saturating_add(120) {
+                    best_ms = Some(best_ms.map_or(ms, |prev| prev.max(ms)));
+                }
+            }
+        }
+    }
+    best_ms
+}
+
+/// 按源分辨率等比计算不超过指定盒子的偶数目标宽高（杜绝 4K / 1080p 缩放奇数报错）
+pub fn compute_target_dims(
+    src_dims: Option<(u32, u32)>,
+    max_w: u32,
+    max_h: u32,
+) -> Option<(u32, u32)> {
+    let (sw, sh) = src_dims?;
+    if sw < 2 || sh < 2 || max_w < 2 || max_h < 2 {
+        return None;
+    }
+    let scale = (max_w as f64 / sw as f64)
+        .min(max_h as f64 / sh as f64)
+        .min(1.0);
     let tw = (((sw as f64 * scale).round() as u32).max(2)) & !1;
     let th = (((sh as f64 * scale).round() as u32).max(2)) & !1;
     Some((tw, th))
 }
 
+/// 按源分辨率等比计算不超过 1920x1080 的偶数目标宽高（供 `scale_cuda=W:H` 精确使用）
+pub fn compute_target_1080p_dims(src_dims: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    compute_target_dims(src_dims, 1920, 1080)
+}
+
 /// 异步调用 ffprobe 分析本地影片总时长、分辨率、码率、HDR/10-bit 与多音轨信息（15s 超时兼容休眠移动机械盘唤醒）
 pub async fn probe_media_file(video_path: &Path, size_bytes: u64) -> MediaProbeInfo {
-    let caps = detect_ffmpeg_capabilities();
+    let caps = tokio::task::spawn_blocking(detect_ffmpeg_capabilities)
+        .await
+        .unwrap_or_else(|_| detect_ffmpeg_capabilities());
     let Some(fp) = caps.ffprobe_path else {
         return heuristic_probe_without_ffprobe(size_bytes);
     };
@@ -347,31 +649,44 @@ fn heuristic_probe_without_ffprobe(size_bytes: u64) -> MediaProbeInfo {
     }
 }
 
+fn parse_hms_duration_sec(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if let Ok(sec) = trimmed.parse::<f64>() {
+        if sec.is_finite() && sec > 0.0 {
+            return Some(sec.round() as u64);
+        }
+    }
+    let mut parts = trimmed.split(':');
+    let h: f64 = parts.next()?.parse().ok()?;
+    let m: f64 = parts.next()?.parse().ok()?;
+    let s: f64 = parts.next()?.parse().ok()?;
+    let total = h * 3600.0 + m * 60.0 + s;
+    if total.is_finite() && total > 0.0 {
+        Some(total.round() as u64)
+    } else {
+        None
+    }
+}
+
 pub fn parse_ffprobe_json(json_bytes: &[u8], size_bytes: u64) -> Option<MediaProbeInfo> {
     let root: Value = serde_json::from_slice(json_bytes).ok()?;
     let format = root.get("format");
 
-    let duration_sec = format
+    let mut duration_sec = format
         .and_then(|f| f.get("duration"))
         .and_then(Value::as_str)
-        .and_then(|s| s.parse::<f64>().ok())
-        .map(|d| d.max(0.0).round() as u64)
+        .and_then(parse_hms_duration_sec)
         .unwrap_or(0);
 
-    let bitrate_mbps = format
-        .and_then(|f| f.get("bit_rate"))
+    let container_format = format
+        .and_then(|f| f.get("format_name"))
         .and_then(Value::as_str)
-        .and_then(|s| s.parse::<f64>().ok())
-        .map(|bps| (bps / 1_000_000.0) as f32)
-        .or_else(|| {
-            if duration_sec > 0 {
-                Some(((size_bytes as f64 * 8.0) / (duration_sec as f64 * 1_000_000.0)) as f32)
-            } else {
-                None
-            }
-        });
+        .unwrap_or("")
+        .to_ascii_lowercase();
 
     let mut video_codec = None;
+    let mut video_bitrate_mbps = None;
+    let mut fps = None;
     let mut width = None;
     let mut height = None;
     let mut is_10bit_or_hdr = false;
@@ -379,23 +694,65 @@ pub fn parse_ffprobe_json(json_bytes: &[u8], size_bytes: u64) -> Option<MediaPro
     let mut is_hlg = false;
     let mut is_dv_profile5 = false;
     let mut audio_tracks = Vec::new();
+    let mut subtitle_tracks = Vec::new();
     let mut audio_idx = 0usize;
+    let mut sub_idx = 0usize;
 
     if let Some(streams) = root.get("streams").and_then(Value::as_array) {
-        for st in streams {
+        for (idx_fallback, st) in streams.iter().enumerate() {
+            // 若 format.duration 缺失（部分 MKV/TS 封装），回退读取流时长或 tags.DURATION
+            if duration_sec == 0 {
+                if let Some(sd) = st
+                    .get("duration")
+                    .and_then(Value::as_str)
+                    .and_then(parse_hms_duration_sec)
+                    .or_else(|| {
+                        st.get("tags")
+                            .and_then(|t| t.get("DURATION").or_else(|| t.get("duration")))
+                            .and_then(Value::as_str)
+                            .and_then(parse_hms_duration_sec)
+                    })
+                {
+                    duration_sec = sd;
+                }
+            }
+
             let ctype = st.get("codec_type").and_then(Value::as_str).unwrap_or("");
             if ctype == "video" && video_codec.is_none() {
+                let is_attached_pic = st
+                    .get("disposition")
+                    .and_then(|d| d.get("attached_pic"))
+                    .and_then(Value::as_u64)
+                    .is_some_and(|v| v == 1);
+                if is_attached_pic {
+                    continue;
+                }
                 let codec = st
                     .get("codec_name")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if codec == "mjpeg" || codec == "png" {
+                if matches!(codec.as_str(), "mjpeg" | "png" | "webp" | "bmp" | "gif") {
                     continue;
                 }
                 video_codec = if codec.is_empty() { None } else { Some(codec) };
+                video_bitrate_mbps = st
+                    .get("bit_rate")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|bps| bps.is_finite() && *bps > 0.0)
+                    .map(|bps| (bps / 1_000_000.0) as f32);
                 width = st.get("width").and_then(Value::as_u64).map(|v| v as u32);
                 height = st.get("height").and_then(Value::as_u64).map(|v| v as u32);
+                fps = st
+                    .get("avg_frame_rate")
+                    .and_then(Value::as_str)
+                    .and_then(parse_ffprobe_rate)
+                    .or_else(|| {
+                        st.get("r_frame_rate")
+                            .and_then(Value::as_str)
+                            .and_then(parse_ffprobe_rate)
+                    });
 
                 let pix = st
                     .get("pix_fmt")
@@ -419,6 +776,7 @@ pub fn parse_ffprobe_json(json_bytes: &[u8], size_bytes: u64) -> Option<MediaPro
                     .to_ascii_lowercase();
                 let mut has_dv_side_data = false;
                 let mut dv_profile: Option<u64> = None;
+                let mut dv_compat_id: Option<u64> = None;
                 if let Some(arr) = st.get("side_data_list").and_then(Value::as_array) {
                     for sd in arr {
                         let stype = sd
@@ -431,14 +789,24 @@ pub fn parse_ffprobe_json(json_bytes: &[u8], size_bytes: u64) -> Option<MediaPro
                             if let Some(p) = sd.get("dv_profile").and_then(Value::as_u64) {
                                 dv_profile = Some(p);
                             }
+                            if let Some(cid) =
+                                sd.get("dv_bl_signal_compatibility_id").and_then(Value::as_u64)
+                            {
+                                dv_compat_id = Some(cid);
+                            }
                         }
                     }
                 }
 
-                // 杜比视界 Profile 5 采用专有 IPT-PQ-C2 色彩空间，常规 zscale 无法映射，单独标识避免跑崩重退紫绿偏色
+                // 杜比视界 Profile 5 采用专有 IPT-PQ-C2 色彩空间，常规 zscale 无法映射；
+                // 若旧版 ffprobe 仅报 DOVI side_data 但缺失 dv_profile 且无 HDR10/HLG 兼容基底层信号，保守归入 DV5 防偏色
+                let has_hdr_base_layer = transfer.contains("smpte2084")
+                    || transfer.contains("arib-std-b67")
+                    || matches!(dv_compat_id, Some(1 | 2 | 4));
                 is_dv_profile5 = dv_profile == Some(5)
                     || tag.contains("dvhe.05")
-                    || tag.contains("dvh1.05");
+                    || tag.contains("dvh1.05")
+                    || (has_dv_side_data && dv_profile.is_none() && !has_hdr_base_layer);
                 is_hlg = transfer.contains("arib-std-b67");
 
                 is_hdr_pq_hlg = !is_dv_profile5
@@ -471,8 +839,8 @@ pub fn parse_ffprobe_json(json_bytes: &[u8], size_bytes: u64) -> Option<MediaPro
                     .unwrap_or("");
                 let high_risk = matches!(
                     codec.as_str(),
-                    "truehd" | "mlp" | "dts" | "dca" | "eac3" | "ac3" | "pcm_bluray"
-                );
+                    "truehd" | "mlp" | "dts" | "dca" | "eac3" | "ac3" | "pcm_bluray" | "pcm_dvd"
+                ) || (codec.starts_with("pcm_") && channels > 2);
                 let mut label_parts = Vec::new();
                 if !title.is_empty() {
                     label_parts.push(title.to_string());
@@ -490,9 +858,77 @@ pub fn parse_ffprobe_json(json_bytes: &[u8], size_bytes: u64) -> Option<MediaPro
                     high_risk,
                 });
                 audio_idx += 1;
+            } else if ctype == "subtitle" {
+                let codec = st
+                    .get("codec_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_ascii_lowercase();
+                let stream_index = st
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize)
+                    .unwrap_or(idx_fallback);
+                let language = st
+                    .get("tags")
+                    .and_then(|t| t.get("language"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let title = st
+                    .get("tags")
+                    .and_then(|t| t.get("title"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let is_default = st
+                    .get("disposition")
+                    .and_then(|d| d.get("default"))
+                    .and_then(Value::as_u64)
+                    .is_some_and(|v| v == 1);
+                let is_text = matches!(
+                    codec.as_str(),
+                    "subrip" | "srt" | "ass" | "ssa" | "webvtt" | "mov_text" | "text" | "smi"
+                );
+                let mut label_parts = Vec::new();
+                if !title.is_empty() {
+                    label_parts.push(title.clone());
+                } else if !language.is_empty() {
+                    label_parts.push(language.to_uppercase());
+                } else {
+                    label_parts.push(format!("字幕 {}", sub_idx + 1));
+                }
+                if !is_text {
+                    label_parts.push(format!("{} 图形", codec.to_uppercase()));
+                }
+                subtitle_tracks.push(ProbedSubtitleTrack {
+                    sub_index: sub_idx,
+                    stream_index,
+                    codec,
+                    language,
+                    title,
+                    label: label_parts.join(" · "),
+                    is_text,
+                    is_default,
+                });
+                sub_idx += 1;
             }
         }
     }
+
+    let bitrate_mbps = format
+        .and_then(|f| f.get("bit_rate"))
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|bps| bps.is_finite() && *bps > 0.0)
+        .map(|bps| (bps / 1_000_000.0) as f32)
+        .or_else(|| {
+            if duration_sec > 0 {
+                Some(((size_bytes as f64 * 8.0) / (duration_sec as f64 * 1_000_000.0)) as f32)
+            } else {
+                None
+            }
+        });
 
     let is_4k = width.unwrap_or(0) >= 3000 || height.unwrap_or(0) >= 1800;
     let is_high_bitrate =
@@ -546,6 +982,9 @@ pub fn parse_ffprobe_json(json_bytes: &[u8], size_bytes: u64) -> Option<MediaPro
     Some(MediaProbeInfo {
         duration_sec,
         bitrate_mbps,
+        video_bitrate_mbps,
+        container_format,
+        fps,
         video_codec,
         width,
         height,
@@ -554,30 +993,68 @@ pub fn parse_ffprobe_json(json_bytes: &[u8], size_bytes: u64) -> Option<MediaPro
         is_hlg,
         is_dv_profile5,
         audio_tracks,
+        subtitle_tracks,
         recommend_compat,
         recommend_mode,
         recommend_reason,
     })
 }
 
+fn parse_ffprobe_rate(raw: &str) -> Option<f32> {
+    let (num_s, den_s) = raw.trim().split_once('/')?;
+    let num: f64 = num_s.parse().ok()?;
+    let den: f64 = den_s.parse().ok()?;
+    if den <= 0.0 || num <= 0.0 {
+        return None;
+    }
+    let val = (num / den) as f32;
+    if val.is_finite() && (5.0..=240.0).contains(&val) {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// 构造 Vulkan `libplacebo` 全 GPU HDR/DV5 -> BT.709 SDR 缩放与色调映射滤镜表达式
+/// 强制附带 `force_divisible_by=2`，彻底杜绝非标准裁边片源二次收缩出奇数高导致 `VK_ERROR_DEVICE_LOST`
+pub fn build_vulkan_placebo_vf(target_dims: Option<(u32, u32)>) -> String {
+    if let Some((tw, th)) = target_dims {
+        format!(
+            "hwupload,libplacebo=w={tw}:h={th}:force_original_aspect_ratio=decrease:force_divisible_by=2:tonemapping=hable:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=nv12,hwdownload,format=nv12"
+        )
+    } else {
+        "hwupload,libplacebo=w=1920:h=1080:force_original_aspect_ratio=decrease:force_divisible_by=2:tonemapping=hable:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=nv12,hwdownload,format=nv12".to_string()
+    }
+}
+
 /// 构造可选 Hable HDR->SDR 色调映射的视频缩放滤镜表达式（自带输入色彩兜底防止非标 10-bit 影片漏标元数据报错）
-fn build_software_or_hybrid_vf(
+pub(crate) fn build_software_or_hybrid_vf_ext(
     target_dims: Option<(u32, u32)>,
+    skip_scale: bool,
     apply_hdr_tonemap: bool,
     is_hlg: bool,
+    out_pix_fmt: &str,
 ) -> String {
-    let base_scale = if let Some((tw, th)) = target_dims {
+    let base_scale = if skip_scale {
+        String::new()
+    } else if let Some((tw, th)) = target_dims {
         format!("scale={tw}:{th}:flags=fast_bilinear")
     } else {
         "scale='min(1920,iw)':-2:flags=fast_bilinear".to_string()
     };
-    if apply_hdr_tonemap {
+    let tail = if apply_hdr_tonemap {
         let in_trc = if is_hlg { "arib-std-b67" } else { "smpte2084" };
+        // FFmpeg 7+ libzimg 要求首段显式给出 rin=tv:p=bt709:m=gbr，否则报 code 3074: no path between colorspaces
         format!(
-            "{base_scale},zscale=tin={in_trc}:min=bt2020nc:pin=bt2020:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+            "zscale=tin={in_trc}:min=bt2020nc:pin=bt2020:rin=tv:t=linear:npl=100:p=bt709:m=gbr,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:p=bt709:r=tv,format={out_pix_fmt}"
         )
     } else {
-        format!("{base_scale},format=yuv420p")
+        format!("format={out_pix_fmt}")
+    };
+    if base_scale.is_empty() {
+        tail
+    } else {
+        format!("{base_scale},{tail}")
     }
 }
 
@@ -638,6 +1115,16 @@ pub fn build_ffmpeg_args_with_options(
 
     if mode != MediaTranscodeMode::AudioCompat {
         match backend {
+            TranscodeBackend::VulkanPlaceboHw => {
+                args.extend([
+                    "-init_hw_device".to_string(),
+                    "vulkan=vk".to_string(),
+                    "-filter_hw_device".to_string(),
+                    "vk".to_string(),
+                    "-hwaccel".to_string(),
+                    "auto".to_string(),
+                ]);
+            }
             TranscodeBackend::CudaFull => {
                 args.extend([
                     "-hwaccel".to_string(),
@@ -653,8 +1140,12 @@ pub fn build_ffmpeg_args_with_options(
         }
     }
 
-    // `-ss` 置于 `-i` 之前：对 60GB+ 大文件实现毫秒级关键帧跳转
+    // `-ss` 置于 `-i` 之前：对 60GB+ 大文件实现毫秒级关键帧跳转；
+    // AudioCompat (-c:v copy) 额外配 `-noaccurate_seek` + `-copyts -start_at_zero` 确保视频回退关键帧时音画误差 < 10ms
     if start_sec > 0 {
+        if mode == MediaTranscodeMode::AudioCompat {
+            args.push("-noaccurate_seek".to_string());
+        }
         args.push("-ss".to_string());
         args.push(start_sec.to_string());
     }
@@ -663,11 +1154,16 @@ pub fn build_ffmpeg_args_with_options(
         "-i".to_string(),
         video_path.to_string_lossy().into_owned(),
         "-map".to_string(),
-        "0:v:0".to_string(),
+        "0:V:0".to_string(),
         "-map".to_string(),
         format!("0:a:{audio_index}?"),
         "-sn".to_string(),
         "-dn".to_string(),
+    ]);
+    if mode == MediaTranscodeMode::AudioCompat && start_sec > 0 {
+        args.extend(["-copyts".to_string(), "-start_at_zero".to_string()]);
+    }
+    args.extend([
         "-avoid_negative_ts".to_string(),
         "make_zero".to_string(),
         "-max_interleave_delta".to_string(),
@@ -680,8 +1176,85 @@ pub fn build_ffmpeg_args_with_options(
         MediaTranscodeMode::AudioCompat => {
             args.extend(["-c:v".to_string(), "copy".to_string()]);
         }
-        MediaTranscodeMode::Compat1080p | MediaTranscodeMode::Direct => match backend {
+        MediaTranscodeMode::Compat1080p
+        | MediaTranscodeMode::Compat4k
+        | MediaTranscodeMode::Auto
+        | MediaTranscodeMode::Direct => match backend {
+            TranscodeBackend::VulkanPlaceboHw => {
+                let vf = build_vulkan_placebo_vf(target_dims);
+                args.extend([
+                    "-vf".to_string(),
+                    vf,
+                    "-colorspace".to_string(),
+                    "bt709".to_string(),
+                    "-color_primaries".to_string(),
+                    "bt709".to_string(),
+                    "-color_trc".to_string(),
+                    "bt709".to_string(),
+                    "-color_range".to_string(),
+                    "tv".to_string(),
+                ]);
+                match encoder {
+                    "h264_nvenc" => {
+                        args.extend([
+                            "-c:v".to_string(),
+                            "h264_nvenc".to_string(),
+                            "-preset".to_string(),
+                            "p3".to_string(),
+                            "-tune".to_string(),
+                            "hq".to_string(),
+                            "-profile:v".to_string(),
+                            "high".to_string(),
+                            "-level".to_string(),
+                            "4.1".to_string(),
+                            "-b:v".to_string(),
+                            "10M".to_string(),
+                            "-maxrate".to_string(),
+                            "14M".to_string(),
+                            "-bufsize".to_string(),
+                            "20M".to_string(),
+                            "-g".to_string(),
+                            "48".to_string(),
+                        ]);
+                    }
+                    "h264_qsv" | "h264_amf" => {
+                        args.extend([
+                            "-c:v".to_string(),
+                            encoder.to_string(),
+                            "-b:v".to_string(),
+                            "10M".to_string(),
+                            "-maxrate".to_string(),
+                            "14M".to_string(),
+                            "-bufsize".to_string(),
+                            "20M".to_string(),
+                            "-g".to_string(),
+                            "48".to_string(),
+                        ]);
+                    }
+                    _ => {
+                        args.extend([
+                            "-c:v".to_string(),
+                            "libx264".to_string(),
+                            "-preset".to_string(),
+                            "superfast".to_string(),
+                            "-profile:v".to_string(),
+                            "high".to_string(),
+                            "-level".to_string(),
+                            "4.1".to_string(),
+                            "-crf".to_string(),
+                            "21".to_string(),
+                            "-maxrate".to_string(),
+                            "12M".to_string(),
+                            "-bufsize".to_string(),
+                            "18M".to_string(),
+                            "-g".to_string(),
+                            "48".to_string(),
+                        ]);
+                    }
+                }
+            }
             TranscodeBackend::CudaFull => {
+                // 全 GPU CUDA 表面严禁附加输出级 -colorspace/-color_range，否则 FFmpeg 7+ 会插入软件 auto_scale_0 触发 -40 失败
                 let (tw, th) = target_dims.unwrap_or((1920, 1080));
                 args.extend([
                     "-vf".to_string(),
@@ -702,25 +1275,28 @@ pub fn build_ffmpeg_args_with_options(
                     "12M".to_string(),
                     "-bufsize".to_string(),
                     "16M".to_string(),
-                    "-colorspace".to_string(),
-                    "bt709".to_string(),
-                    "-color_primaries".to_string(),
-                    "bt709".to_string(),
-                    "-color_trc".to_string(),
-                    "bt709".to_string(),
-                    "-color_range".to_string(),
-                    "tv".to_string(),
                     "-g".to_string(),
                     "48".to_string(),
                 ]);
             }
             TranscodeBackend::HybridHw => {
-                let scale_expr = build_software_or_hybrid_vf(target_dims, apply_hdr_tonemap, is_hlg);
+                let hw_pix = if encoder == "libx264" {
+                    "yuv420p"
+                } else {
+                    "nv12"
+                };
+                let scale_expr = build_software_or_hybrid_vf_ext(
+                    target_dims,
+                    false,
+                    apply_hdr_tonemap,
+                    is_hlg,
+                    hw_pix,
+                );
                 args.extend([
                     "-vf".to_string(),
                     scale_expr,
                     "-pix_fmt".to_string(),
-                    "yuv420p".to_string(),
+                    hw_pix.to_string(),
                     "-colorspace".to_string(),
                     "bt709".to_string(),
                     "-color_primaries".to_string(),
@@ -792,7 +1368,13 @@ pub fn build_ffmpeg_args_with_options(
                 }
             }
             TranscodeBackend::CpuSafe => {
-                let scale_expr = build_software_or_hybrid_vf(target_dims, apply_hdr_tonemap, is_hlg);
+                let scale_expr = build_software_or_hybrid_vf_ext(
+                    target_dims,
+                    false,
+                    apply_hdr_tonemap,
+                    is_hlg,
+                    "yuv420p",
+                );
                 args.extend([
                     "-vf".to_string(),
                     scale_expr,
@@ -830,14 +1412,22 @@ pub fn build_ffmpeg_args_with_options(
     }
 
     // 5.1/7.1 蓝光影院音轨自动启用 ITU 中置人声增强归一化下混（FC +3dB 防人声被环境爆炸声淹没）+ 320k 广播级高码率 AAC
-    let af_expr = if src_audio_channels >= 6 {
-        "pan=stereo|FL<0.5*FL+0.707*FC+0.35*BL+0.35*SL+0.25*LFE|FR<0.5*FR+0.707*FC+0.35*BR+0.35*SR+0.25*LFE,aresample=async=1:first_pts=0"
+    // AudioCompat (-c:v copy) 严禁附加 `:first_pts=0`，避免视频回退关键帧后音频强行归零造成数秒音画不同步
+    let resample_tail = if mode == MediaTranscodeMode::AudioCompat {
+        "aresample=async=1"
     } else {
         "aresample=async=1:first_pts=0"
     };
+    let af_expr = if src_audio_channels >= 6 {
+        format!(
+            "pan=stereo|FL<0.5*FL+0.707*FC+0.35*BL+0.35*SL+0.25*LFE|FR<0.5*FR+0.707*FC+0.35*BR+0.35*SR+0.25*LFE,{resample_tail}"
+        )
+    } else {
+        resample_tail.to_string()
+    };
     args.extend([
         "-af".to_string(),
-        af_expr.to_string(),
+        af_expr,
         "-c:a".to_string(),
         "aac".to_string(),
         "-ac".to_string(),
@@ -868,18 +1458,27 @@ pub async fn start_gated_transcode_stream(
     audio_index: usize,
     meta: &TranscodeMediaMeta,
 ) -> Result<(Child, ChildStdout, Bytes, String), String> {
-    let caps = detect_ffmpeg_capabilities();
+    let caps = tokio::task::spawn_blocking(detect_ffmpeg_capabilities)
+        .await
+        .unwrap_or_else(|_| detect_ffmpeg_capabilities());
     let ffmpeg_path = caps.ffmpeg_path.ok_or_else(|| {
         "本机未检测到 ffmpeg，无法启用兼容转码（请安装 ffmpeg 或保持原画直推）".to_string()
     })?;
 
+    // 入口钳制 audio_index，避免越界时 `-map 0:a:{idx}?` 静默产出无声视频
+    let safe_audio_index = if audio_index < meta.audio_track_channels.len() {
+        audio_index
+    } else {
+        0
+    };
     let target_dims = compute_target_1080p_dims(meta.src_dims);
     let src_audio_channels = meta
         .audio_track_channels
-        .get(audio_index)
+        .get(safe_audio_index)
         .copied()
         .unwrap_or(2);
-    let want_tonemap = meta.is_hdr_pq_hlg && caps.hdr_tonemap_filter;
+    let want_hdr_map = meta.is_hdr_pq_hlg || meta.is_dv_profile5;
+    let is_4k_src = meta.src_dims.is_some_and(|(w, h)| w >= 3000 || h >= 1800);
 
     let mut candidates: Vec<(MediaTranscodeMode, TranscodeBackend, bool, String)> = Vec::new();
     if mode == MediaTranscodeMode::AudioCompat {
@@ -905,13 +1504,13 @@ pub async fn start_gated_transcode_stream(
             "1080p 自动兼容软编兜底 (libx264)".to_string(),
         ));
     } else {
-        // 若源片是真 4K HDR10/HLG 且本机 FFmpeg 支持 zscale Hable 色调映射，优先走 HDR->SDR 映射 + 硬编，消除老电视画面泛白发灰
-        if want_tonemap && caps.is_hardware {
+        // 优先走 Vulkan libplacebo 全 GPU 色调映射（比纯 CPU zscale 快数倍，且原生支持 HDR10 / HLG / DV Profile 5）
+        if want_hdr_map && caps.vulkan_libplacebo && caps.is_hardware {
             candidates.push((
                 mode,
-                TranscodeBackend::HybridHw,
-                true,
-                format!("1080p HDR->SDR 色调映射硬编 ({})", caps.video_encoder),
+                TranscodeBackend::VulkanPlaceboHw,
+                false,
+                format!("1080p Vulkan GPU HDR 映射硬编 ({})", caps.video_encoder),
             ));
         }
         if caps.cuda_full_pipeline && target_dims.is_some() {
@@ -922,20 +1521,21 @@ pub async fn start_gated_transcode_stream(
                 "1080p 全 GPU 极速转码 (CUDA+NVENC)".to_string(),
             ));
         }
+        // 仅非 4K 片源且不支持 Vulkan GPU 时才允许 CPU zscale 映射，彻底杜绝 4K 原盘掉进纯 CPU 浮点映射拖垮实时倍速
+        if meta.is_hdr_pq_hlg && !is_4k_src && caps.hdr_tonemap_filter && caps.is_hardware {
+            candidates.push((
+                mode,
+                TranscodeBackend::HybridHw,
+                true,
+                format!("1080p HDR->SDR 色调映射硬编 ({})", caps.video_encoder),
+            ));
+        }
         if caps.is_hardware {
             candidates.push((
                 mode,
                 TranscodeBackend::HybridHw,
                 false,
                 format!("1080p 硬件转码 ({})", caps.video_encoder),
-            ));
-        }
-        if want_tonemap && !caps.is_hardware {
-            candidates.push((
-                mode,
-                TranscodeBackend::CpuSafe,
-                true,
-                "1080p HDR->SDR 色调映射软编 (libx264)".to_string(),
             ));
         }
         candidates.push((
@@ -954,7 +1554,7 @@ pub async fn start_gated_transcode_stream(
             cand_mode,
             backend,
             start_sec,
-            audio_index,
+            safe_audio_index,
             &caps.video_encoder,
             target_dims,
             apply_tonemap,
@@ -983,7 +1583,9 @@ pub async fn start_gated_transcode_stream(
             let _ = child.kill().await;
             continue;
         };
-        let mut stderr = child.stderr.take();
+        // spawn 后立刻异步排空 stderr，根绝 Windows 4KB 管道写满导致 12s 门控期间死锁 FFmpeg
+        let stderr_drain =
+            StderrRingDrain::spawn(child.stderr.take(), Some(("transcode", label.clone())));
 
         // 首包门控：最多等待 12s 读取至少 7 个 TS 包（1316 B）并校验 0x47 同步字
         const GATE_MIN_BYTES: usize = 188 * 7;
@@ -1007,53 +1609,18 @@ pub async fn start_gated_transcode_stream(
             && (first_buf.len() < 189 || first_buf[188] == 0x47);
 
         if valid_ts {
-            // 后台持续排空 stderr 防止长片播放写满 OS 管道缓冲死锁子进程，并在异常退出时记录尾部原因
-            if let Some(mut err_pipe) = stderr.take() {
-                let label_for_log = label.clone();
-                tokio::spawn(async move {
-                    let mut tail = Vec::with_capacity(1024);
-                    let mut chunk = [0u8; 1024];
-                    while let Ok(n) = err_pipe.read(&mut chunk).await {
-                        if n == 0 {
-                            break;
-                        }
-                        if tail.len() + n > 1024 {
-                            tail.clear();
-                        }
-                        tail.extend_from_slice(&chunk[..n.min(1024)]);
-                    }
-                    if !tail.is_empty() {
-                        let text = String::from_utf8_lossy(&tail).trim().to_string();
-                        if !text.is_empty() {
-                            append_log_line(
-                                "WARN",
-                                "transcode",
-                                &format!("FFmpeg ({label_for_log}) 提示: {text}"),
-                            );
-                        }
-                    }
-                });
-            }
             return Ok((child, stdout, Bytes::from(first_buf), label));
         }
 
-        // 当前候选管线未产出合法 TS 首包：杀掉进程并提取 stderr 报错落盘，无缝切换下一档回退管线
+        // 当前候选管线未产出合法 TS 首包：杀掉进程并提取环形尾部 stderr 报错，无缝切换下一档回退管线
         let _ = child.kill().await;
         let _ = child.wait().await;
-        let mut err_msg = String::new();
-        if let Some(mut err_pipe) = stderr.take() {
-            let mut err_bytes = Vec::new();
-            let _ = tokio::time::timeout(
-                Duration::from_millis(300),
-                err_pipe.read_to_end(&mut err_bytes),
-            )
-            .await;
-            err_msg = String::from_utf8_lossy(&err_bytes).trim().to_string();
-        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let err_msg = stderr_drain.tail_string(240);
         let reason = if err_msg.is_empty() {
             "首包超时或提前 EOF".to_string()
         } else {
-            err_msg.chars().rev().take(240).collect::<String>().chars().rev().collect()
+            err_msg
         };
         append_log_line(
             "WARN",
@@ -1126,6 +1693,7 @@ mod tests {
         assert!(ss_pos < i_pos, "-ss 必须在 -i 之前以支持 60GB 大文件秒级 seek");
         assert!(args.contains(&"scale_cuda=1920:804:format=nv12".to_string()));
         assert!(!args.contains(&"-pix_fmt".to_string()), "全 CUDA 管线严禁混带软件 -pix_fmt yuv420p");
+        assert!(!args.contains(&"-colorspace".to_string()), "全 CUDA 管线严禁附带输出级 -colorspace 防触发软件 auto_scale 报错");
         assert!(!args.iter().any(|a| a.contains("nobuffer")), "严禁对高码率本地原盘启用 +nobuffer");
         assert!(args.contains(&"-flush_packets".to_string()));
         assert!(args.contains(&"320k".to_string()));
@@ -1144,8 +1712,10 @@ mod tests {
             8,
         );
         assert!(
-            hdr_args.iter().any(|a| a.contains("tin=smpte2084") && a.contains("tonemap=tonemap=hable")),
-            "HDR 转码必须携带输入色彩兜底参数并启用 Hable 色调映射"
+            hdr_args.iter().any(|a| a.contains("tin=smpte2084")
+                && a.contains("rin=tv:t=linear:npl=100:p=bt709:m=gbr")
+                && a.contains("tonemap=tonemap=hable")),
+            "HDR 转码必须携带 FFmpeg 7+ libzimg 合法色彩路径参数并启用 Hable 色调映射"
         );
         assert!(
             hdr_args.iter().any(|a| a.contains("0.707*FC")),
@@ -1170,5 +1740,142 @@ mod tests {
         let dv5_info = parse_ffprobe_json(dv5_json, 18_000_000_000).unwrap();
         assert!(dv5_info.is_dv_profile5);
         assert!(!dv5_info.is_hdr_pq_hlg, "DV Profile 5 绝不应挂载常规 zscale");
+    }
+
+    #[test]
+    fn transcode_mode_serde_matches_frontend_wire_names_and_aliases() {
+        let pairs = [
+            (MediaTranscodeMode::Auto, "\"auto\""),
+            (MediaTranscodeMode::Direct, "\"direct\""),
+            (MediaTranscodeMode::AudioCompat, "\"audio-compat\""),
+            (MediaTranscodeMode::Compat4k, "\"compat-4k\""),
+            (MediaTranscodeMode::Compat1080p, "\"compat-1080p\""),
+        ];
+        for (variant, expected_json) in pairs {
+            assert_eq!(serde_json::to_string(&variant).unwrap(), expected_json);
+            let parsed: MediaTranscodeMode = serde_json::from_str(expected_json).unwrap();
+            assert_eq!(parsed, variant);
+        }
+        // 兼容历史别名防旧版请求报错
+        assert_eq!(
+            serde_json::from_str::<MediaTranscodeMode>("\"compat1080p\"").unwrap(),
+            MediaTranscodeMode::Compat1080p
+        );
+        assert_eq!(
+            serde_json::from_str::<MediaTranscodeMode>("\"compat4k\"").unwrap(),
+            MediaTranscodeMode::Compat4k
+        );
+    }
+
+    #[test]
+    fn parses_embedded_text_and_bitmap_subtitle_tracks_and_fps() {
+        let sample = r#"{
+          "format": { "duration": "5400", "bit_rate": "32000000", "format_name": "matroska,webm" },
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "hevc",
+              "width": 3840,
+              "height": 2160,
+              "avg_frame_rate": "24000/1001"
+            },
+            {
+              "index": 2,
+              "codec_type": "subtitle",
+              "codec_name": "subrip",
+              "disposition": { "default": 1 },
+              "tags": { "language": "chi", "title": "简体中文" }
+            },
+            {
+              "index": 3,
+              "codec_type": "subtitle",
+              "codec_name": "hdmv_pgs_subtitle",
+              "tags": { "language": "eng" }
+            }
+          ]
+        }"#
+        .as_bytes();
+        let info = parse_ffprobe_json(sample, 21_600_000_000).unwrap();
+        assert_eq!(info.container_format, "matroska,webm");
+        assert!((info.fps.unwrap() - 23.976).abs() < 0.05);
+        assert_eq!(info.subtitle_tracks.len(), 2);
+        assert!(info.subtitle_tracks[0].is_text);
+        assert!(info.subtitle_tracks[0].is_default);
+        assert_eq!(info.subtitle_tracks[0].sub_index, 0);
+        assert!(!info.subtitle_tracks[1].is_text);
+        assert_eq!(info.subtitle_tracks[1].sub_index, 1);
+    }
+
+    #[test]
+    fn vulkan_placebo_vf_enforces_even_dimensions_and_audio_compat_avoids_desync() {
+        let vf_sized = build_vulkan_placebo_vf(Some((1916, 1080)));
+        assert!(vf_sized.contains(":force_divisible_by=2:"));
+        let vf_fallback = build_vulkan_placebo_vf(None);
+        assert!(vf_fallback.contains(":force_divisible_by=2:"));
+
+        let args = build_ffmpeg_args_with_options(
+            Path::new(r"F:\Movies\Remux.mkv"),
+            MediaTranscodeMode::AudioCompat,
+            TranscodeBackend::HybridHw,
+            600,
+            0,
+            "h264_nvenc",
+            None,
+            false,
+            false,
+            6,
+        );
+        assert!(args.contains(&"-noaccurate_seek".to_string()));
+        assert!(args.contains(&"-copyts".to_string()));
+        assert!(args.contains(&"-start_at_zero".to_string()));
+        assert!(args.contains(&"0:V:0".to_string()));
+        assert!(
+            !args.iter().any(|a| a.contains("first_pts=0")),
+            "AudioCompat (-c:v copy) 严禁带 first_pts=0 导致音画错位"
+        );
+    }
+
+    #[test]
+    fn ffprobe_skips_attached_pic_falls_back_stream_duration_and_guards_unknown_dovi() {
+        let sample = br#"{
+          "format": { "format_name": "matroska,webm" },
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "webp",
+              "disposition": { "attached_pic": 1 },
+              "width": 600,
+              "height": 900
+            },
+            {
+              "index": 1,
+              "codec_type": "video",
+              "codec_name": "hevc",
+              "width": 3840,
+              "height": 2160,
+              "bit_rate": "34000000",
+              "pix_fmt": "yuv420p10le",
+              "tags": { "DURATION": "01:30:00.500" },
+              "side_data_list": [{ "side_data_type": "DOVI configuration record" }]
+            }
+          ]
+        }"#;
+        let info = parse_ffprobe_json(sample, 24_000_000_000).unwrap();
+        assert_eq!(info.video_codec.as_deref(), Some("hevc"));
+        assert_eq!(info.width, Some(3840));
+        assert_eq!(info.duration_sec, 5401);
+        assert!((info.video_bitrate_mbps.unwrap() - 34.0).abs() < 0.2);
+        assert!(info.is_dv_profile5, "无 HDR 基底层信号的未知 DOVI 应保守归入 DV5");
+
+        // 环形 stderr 缓冲超长时应保留尾部关键信息而非整段清零
+        let mut ring = VecDeque::new();
+        push_ring_bytes(&mut ring, &"A".repeat(1500).into_bytes(), 2048);
+        push_ring_bytes(&mut ring, &"ERR_TAIL".repeat(100).into_bytes(), 2048);
+        let text: String = ring.into_iter().map(|b| b as char).collect();
+        assert_eq!(text.len(), 2048);
+        assert!(text.ends_with("ERR_TAIL"));
+        assert!(text.starts_with('A'));
     }
 }

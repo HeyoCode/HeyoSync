@@ -620,7 +620,7 @@ input {
 
 .dock-btn {
   height: 32px;
-  padding: 0 12px;
+  padding: 0 10px;
   border-radius: 999px;
   font-size: 12.5px;
   font-weight: 500;
@@ -628,6 +628,8 @@ input {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: background 150ms ease, color 150ms ease;
 }
 
@@ -701,14 +703,31 @@ input {
 
 .cinema-drop.solid {
   border-style: solid;
+  justify-content: flex-start;
+  overflow-y: auto;
+  padding: 16px 20px;
 }
 
 .cinema-player {
   width: 100%;
-  max-width: 560px;
+  max-width: 620px;
+  margin: auto 0;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
+}
+
+@media (max-height: 440px) {
+  .stage {
+    padding: 12px 22px 10px;
+    gap: 10px;
+  }
+  .cinema-drop.solid {
+    padding: 10px 16px;
+  }
+  .cinema-player {
+    gap: 8px;
+  }
 }
 
 .cinema-meta {

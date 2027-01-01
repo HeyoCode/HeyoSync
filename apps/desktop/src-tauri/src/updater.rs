@@ -18,7 +18,7 @@ use tauri::{AppHandle, Emitter};
 
 pub const APP_NAME: &str = "HeyoSync";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const EMBEDDED_TV_VERSION: &str = "0.1.7";
+pub const EMBEDDED_TV_VERSION: &str = "0.1.8";
 pub const AUTHOR_NAME: &str = "Heyo";
 pub const LICENSE_NAME: &str = "MIT License";
 pub const GITHUB_REPO_URL: &str = "https://github.com/HeyoCode/HeyoSync";

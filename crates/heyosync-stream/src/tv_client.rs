@@ -49,6 +49,11 @@ pub struct TvHelloAck {
     pub hevc_max_width: Option<u32>,
     pub hevc_max_height: Option<u32>,
     pub hevc_max_blocks_per_sec: Option<u64>,
+    pub hevc_main10: bool,
+    pub supports_hdr10: bool,
+    pub supports_dolby_vision: bool,
+    pub total_ram_mb: u32,
+    pub supports_hls: bool,
     pub supports_lpcm: bool,
     pub audio_ext: Vec<String>,
 }
@@ -286,6 +291,28 @@ impl TvStreamClient {
             .get("hevc_max_blocks_per_sec")
             .and_then(Value::as_u64)
             .filter(|&b| b >= 100_000);
+        let hevc_main10 = resp
+            .get("hevc_main10")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let supports_hdr10 = resp
+            .get("supports_hdr10")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let supports_dolby_vision = resp
+            .get("supports_dolby_vision")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let total_ram_mb = resp
+            .get("total_ram_mb")
+            .and_then(Value::as_u64)
+            .map(|v| v as u32)
+            .filter(|&v| v > 0)
+            .unwrap_or(2048);
+        let supports_hls = resp
+            .get("supports_hls")
+            .and_then(Value::as_bool)
+            .unwrap_or(version_code >= 9);
         let audio_ext: Vec<String> = resp
             .get("audio_ext")
             .and_then(Value::as_array)
@@ -316,6 +343,11 @@ impl TvStreamClient {
             hevc_max_width,
             hevc_max_height,
             hevc_max_blocks_per_sec,
+            hevc_main10,
+            supports_hdr10,
+            supports_dolby_vision,
+            total_ram_mb,
+            supports_hls,
             supports_lpcm,
             audio_ext,
         };
@@ -480,6 +512,10 @@ impl TvStreamClient {
     /// 动态控制是否向电视转发实时音频流（`PcOnly` 模式下屏蔽副轨静音 AAC，避免无用包发往电视）
     pub fn set_tv_audio_enabled(&self, enabled: bool) {
         self.tv_audio_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn tv_ip(&self) -> Ipv4Addr {
+        self.tv_ip
     }
 
     pub fn rtt_ms(&self) -> u32 {
@@ -699,16 +735,28 @@ impl TvStreamClient {
         sub_url: Option<&str>,
         title: &str,
     ) -> Result<(), TvClientError> {
+        self.push_direct_media_at(url, sub_url, title, 0).await
+    }
+
+    pub async fn push_direct_media_at(
+        &self,
+        url: &str,
+        sub_url: Option<&str>,
+        title: &str,
+        start_ms: u64,
+    ) -> Result<(), TvClientError> {
         // 递增流代际序号并清空旧流遥测快照，防止在途旧 TELEMETRY 覆盖新流或导致连续快进二次累加
         let seq = self.media_seq.fetch_add(1, Ordering::SeqCst).saturating_add(1);
         *self.latest_telemetry.lock().await = None;
+        self.pending_seek_delta_sec.store(0, Ordering::Relaxed);
         self.send_ctrl_json(
             &json!({
                 "type": "MEDIA_PUSH",
                 "url": url,
                 "sub_url": sub_url,
                 "title": title,
-                "media_seq": seq
+                "media_seq": seq,
+                "start_ms": start_ms
             }),
             Duration::from_millis(2500),
         )

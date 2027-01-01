@@ -3,11 +3,14 @@ package com.heyosync.tv
 import android.app.ActivityManager
 import android.content.Context
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.util.Log
+import android.view.Display
 import android.view.Surface
+import android.view.WindowManager
 import java.nio.ByteBuffer
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -757,6 +760,137 @@ class LowLatencyVideoDecoder(
                 else -> 489_600
             }
             return intArrayOf(safeW, safeH, maxBlocksPerSec)
+        }
+
+        /** 获取设备总物理内存（MB），供自适应点播缓冲与码率上限决策 */
+        fun queryTotalRamMb(context: Context): Int {
+            return runCatching {
+                val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                    ?: return@runCatching 2048
+                val mi = ActivityManager.MemoryInfo()
+                am.getMemoryInfo(mi)
+                val mb = (mi.totalMem / (1024L * 1024L)).toInt()
+                if (mb > 0) mb else 2048
+            }.getOrDefault(2048)
+        }
+
+        /** 探测电视是否具备真正的硬件 HEVC Main10 (10-bit) 解码能力 */
+        fun queryHardwareHevcMain10(context: Context): Boolean {
+            if (shouldCapTo1080pForLegacyRam(context)) return false
+            return runCatching {
+                val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+                for (info in list.codecInfos) {
+                    if (info.isEncoder || isSoftwareDecoderName(info.name)) continue
+                    for (t in info.supportedTypes) {
+                        if (t.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)) {
+                            val caps = info.getCapabilitiesForType(t) ?: continue
+                            for (pl in caps.profileLevels) {
+                                if (pl.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 ||
+                                    pl.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 ||
+                                    pl.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus
+                                ) {
+                                    return@runCatching true
+                                }
+                            }
+                        }
+                    }
+                }
+                false
+            }.getOrDefault(false)
+        }
+
+        /** 探测电视屏幕 + 硬件解码器是否真正支持 HDR10 输出（合法允许 EDID 未报亮度的 -1f/0f，仅拦截明确 <250 nits 假 HDR） */
+        @Suppress("DEPRECATION")
+        fun queryDisplayHdr10(context: Context): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+            if (!queryHardwareHevcMain10(context)) return false
+            return runCatching {
+                val display: Display? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    runCatching { context.display }.getOrNull()
+                } else {
+                    null
+                } ?: (context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.defaultDisplay
+                val caps = display?.hdrCapabilities ?: return@runCatching false
+                if (caps.desiredMaxLuminance > 0f && caps.desiredMaxLuminance < 250f) {
+                    return@runCatching false
+                }
+                caps.supportedHdrTypes.any {
+                    it == Display.HdrCapabilities.HDR_TYPE_HDR10 ||
+                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                            it == Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS)
+                }
+            }.getOrDefault(false)
+        }
+
+        private fun queryHardwareDolbyVisionDecoder(): Boolean {
+            return runCatching {
+                val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+                list.codecInfos.any { info ->
+                    !info.isEncoder && info.supportedTypes.any {
+                        it.equals("video/dolby-vision", ignoreCase = true)
+                    }
+                }
+            }.getOrDefault(false)
+        }
+
+        /** 独立探测电视是否同时具备杜比视界解码器与面板输出能力（避免无 DV 授权盒子直推 DV Profile 5 报错） */
+        @Suppress("DEPRECATION")
+        fun queryDisplayDolbyVision(context: Context): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+            if (!queryHardwareDolbyVisionDecoder()) return false
+            return runCatching {
+                val display: Display? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    runCatching { context.display }.getOrNull()
+                } else {
+                    null
+                } ?: (context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.defaultDisplay
+                val caps = display?.hdrCapabilities ?: return@runCatching false
+                if (caps.desiredMaxLuminance > 0f && caps.desiredMaxLuminance < 250f) {
+                    return@runCatching false
+                }
+                caps.supportedHdrTypes.any { it == Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION }
+            }.getOrDefault(false)
+        }
+
+        /** 真实扫描电视系统 MediaCodecList 支持的音频解码格式并合并可选 FFmpeg 音频扩展；
+         *  未集成 FFmpeg 音频扩展时对国产电视常见的受限 OMX DTS/TrueHD 采取保守策略，防止放行直推后无声或 AudioTrack 崩溃 */
+        fun querySupportedAudioCodecs(ffmpegAudioAvailable: Boolean): List<String> {
+            val supported = linkedSetOf("lpcm", "aac", "mp3", "pcm")
+            if (ffmpegAudioAvailable) {
+                supported.addAll(listOf("ac3", "eac3", "dts", "dca", "flac", "vorbis", "opus"))
+            }
+            runCatching {
+                val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+                for (info in list.codecInfos) {
+                    if (info.isEncoder) continue
+                    val nameLower = info.name.lowercase()
+                    // 排除仅占位或受限的第三方/厂商直通假解码器
+                    val isLikelyPassthroughStub =
+                        nameLower.contains("passthrough") || nameLower.contains("raw")
+                    if (isLikelyPassthroughStub) continue
+                    for (rawType in info.supportedTypes) {
+                        val lowerType = rawType.lowercase()
+                        val maxCh = runCatching {
+                            info.getCapabilitiesForType(rawType).audioCapabilities?.maxInputChannelCount ?: 0
+                        }.getOrDefault(0)
+                        when (lowerType) {
+                            "audio/ac3" -> if (maxCh >= 2) supported.add("ac3")
+                            "audio/eac3", "audio/eac3-joc" -> if (maxCh >= 2) supported.add("eac3")
+                            "audio/flac" -> supported.add("flac")
+                            "audio/opus" -> supported.add("opus")
+                            "audio/vorbis" -> supported.add("vorbis")
+                            "audio/vnd.dts", "audio/vnd.dts.hd", "audio/dts" -> {
+                                if (ffmpegAudioAvailable) {
+                                    supported.add("dts")
+                                    supported.add("dca")
+                                }
+                            }
+                            // LGPL FFmpeg 音频扩展不编入 TrueHD/MLP，绝不借 ffmpegAudioAvailable 盲信放行
+                        }
+                    }
+                }
+            }
+            return supported.toList()
         }
 
         private fun copyWith4ByteStartCode(src: ByteArray, offset: Int, len: Int): ByteArray {
