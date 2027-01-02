@@ -28,7 +28,7 @@ pub enum BrandSlug {
     Generic,
 }
 
-/// 局域网电视统一能力画像（合并去重 SSDP / mDNS / ADB）
+/// 局域网电视统一能力画像（合并去重 SSDP / mDNS / UDP 信标 / ADB）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TvDevice {
@@ -37,6 +37,15 @@ pub struct TvDevice {
     pub ip: Ipv4Addr,
     pub brand: BrandSlug,
     pub link_hint: String,
+    /// 最近一次扫描或定向探测中是否确认局域网在线可达
+    #[serde(default)]
+    pub online: bool,
+    /// UPnP 设备唯一标识（用于同一台电视 DHCP 换 IP 后自动合并去重）
+    #[serde(default)]
+    pub udn: Option<String>,
+    /// 最近一次发现的 DLNA deviceDescription.xml 地址（用于组播受限时定向复验）
+    #[serde(default)]
+    pub dlna_location: Option<String>,
     pub has_tv_app: bool,
     pub app_online: bool,
     pub app_version: Option<String>,

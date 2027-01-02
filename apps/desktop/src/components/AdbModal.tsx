@@ -373,7 +373,8 @@ export function AdbModal({
       return;
     }
 
-    if (selectedDevice?.adbLegacyPort || selectedDevice?.adbTlsPair || selectedDevice?.adbAuthorized) {
+    // 仅当最近一次扫描/探测明确发现活跃 ADB 端口时才直接跳过教程进入 Step 2，避免历史 adbAuthorized 掩盖已关闭的 5555
+    if (selectedDevice?.adbLegacyPort || selectedDevice?.adbTlsPair || selectedDevice?.adbTlsConn) {
       const readyPort =
         selectedDevice.adbLegacyPort ??
         selectedDevice.adbTlsConn ??

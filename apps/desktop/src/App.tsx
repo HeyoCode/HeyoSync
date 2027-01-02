@@ -42,6 +42,7 @@ export function App() {
     return saved === 'dark' ? 'dark' : 'light';
   });
   const [scanning, setScanning] = useState(false);
+  const scanningRef = useRef(false);
   const [fixingFw, setFixingFw] = useState(false);
   const [adbOpen, setAdbOpen] = useState(false);
   const [diagOpen, setDiagOpen] = useState(false);
@@ -297,25 +298,53 @@ export function App() {
     }
   }, [showToast, bi]);
 
-  const handleScan = useCallback(async () => {
-    if (!isTauriRuntime()) {
-      showToast(bi('浏览器预览模式未连接本地引擎', 'Preview mode is not connected to native engine'));
-      return;
-    }
-    setScanning(true);
-    try {
-      const list = await api.scanDevices();
-      showToast(
-        list.length > 0
-          ? bi(`发现 ${list.length} 台局域网设备`, `Found ${list.length} LAN TV device(s)`)
-          : bi('未发现设备，可手动添加电视 IP', 'No TV found; try adding TV IP manually'),
-      );
-    } catch (err) {
-      showToast(bi(`扫描失败：${String(err)}`, `Scan failed: ${String(err)}`), true);
-    } finally {
-      setScanning(false);
-    }
-  }, [showToast, bi]);
+  const handleScan = useCallback(
+    async (silent = false) => {
+      if (!isTauriRuntime()) {
+        if (!silent) {
+          showToast(bi('浏览器预览模式未连接本地引擎', 'Preview mode is not connected to native engine'));
+        }
+        return;
+      }
+      if (scanningRef.current) return;
+      scanningRef.current = true;
+      setScanning(true);
+      try {
+        const list = await api.scanDevices();
+        if (!silent) {
+          const onlineCnt = list.filter((d) => d.online).length;
+          const offlineCnt = list.length - onlineCnt;
+          if (onlineCnt > 0 && offlineCnt > 0) {
+            showToast(
+              bi(
+                `发现 ${onlineCnt} 台在线电视（另有 ${offlineCnt} 台离线已保存）`,
+                `Found ${onlineCnt} online TV(s) (${offlineCnt} offline saved)`,
+              ),
+            );
+          } else if (onlineCnt > 0) {
+            showToast(bi(`发现 ${onlineCnt} 台在线电视`, `Found ${onlineCnt} online LAN TV(s)`));
+          } else if (offlineCnt > 0) {
+            showToast(
+              bi(
+                `暂未发现在线电视（保留 ${offlineCnt} 台离线已保存记录）`,
+                `No online TV found (${offlineCnt} offline saved)`,
+              ),
+            );
+          } else {
+            showToast(bi('未发现在线电视，可手动添加电视 IP', 'No online TV found; try adding TV IP manually'));
+          }
+        }
+      } catch (err) {
+        if (!silent) {
+          showToast(bi(`扫描失败：${String(err)}`, `Scan failed: ${String(err)}`), true);
+        }
+      } finally {
+        scanningRef.current = false;
+        setScanning(false);
+      }
+    },
+    [showToast, bi],
+  );
 
   // 启动时瞬时水合 Rust 后端状态快照（托盘销毁重开后自动回到活跃影片或实时舞台）
   useEffect(() => {
@@ -405,11 +434,14 @@ export function App() {
         }
         unlistenTvEnded = fnTvEnded;
 
-        if (snap.devices.length === 0) {
+        // 每次冷启动/窗口重建后在后台静默刷新一次真实在线态（无论是否有历史缓存，防止一直显示陈旧离线缓存）
+        if (!scanningRef.current) {
+          scanningRef.current = true;
           setScanning(true);
           try {
             await api.scanDevices();
           } finally {
+            scanningRef.current = false;
             if (!disposed) setScanning(false);
           }
         }
@@ -690,11 +722,34 @@ export function App() {
   const handleAddManualIp = async (ip: string): Promise<boolean> => {
     try {
       const dev = await api.addManualIp(ip);
-      showToast(bi(`已添加 ${dev.name} (${dev.ip})`, `Added ${dev.name} (${dev.ip})`));
+      if (dev.online) {
+        const caps: string[] = [];
+        if (dev.appOnline) caps.push(bi('增强端', 'TV App'));
+        if (dev.dlnaAvTransport) caps.push('DLNA');
+        if (dev.adbLegacyPort) caps.push(`ADB:${dev.adbLegacyPort}`);
+        const suffix = caps.length > 0 ? ` · ${caps.join(' / ')}` : '';
+        showToast(bi(`已添加 ${dev.name} (${dev.ip})${suffix}`, `Added ${dev.name} (${dev.ip})${suffix}`));
+      } else {
+        showToast(
+          bi(
+            `已保存 ${dev.ip}（当前未探测到在线服务，请确认电视开机且同网段）`,
+            `Saved ${dev.ip} (currently offline; verify TV power and LAN)`,
+          ),
+        );
+      }
       return true;
     } catch (err) {
       showToast(String(err), true);
       return false;
+    }
+  };
+
+  const handleRemoveDevice = async (deviceId: string) => {
+    try {
+      await api.removeDevice(deviceId);
+      showToast(bi('已从设备列表移除', 'Device removed from saved list'));
+    } catch (err) {
+      showToast(String(err), true);
     }
   };
 
@@ -832,8 +887,9 @@ export function App() {
             isLive={isLive}
             scanning={scanning}
             onSelect={(id) => void handleSelectDevice(id)}
-            onScan={() => void handleScan()}
+            onScan={() => void handleScan(false)}
             onAddManualIp={handleAddManualIp}
+            onRemoveDevice={handleRemoveDevice}
           />
 
           <div className="topbar-right">

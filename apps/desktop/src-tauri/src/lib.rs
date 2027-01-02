@@ -15,7 +15,8 @@ use heyosync_core::{
     TroubleshootHint, TvDevice, DLNA_MEDIA_PORT_RANGE,
 };
 use heyosync_discovery::{
-    list_lan_interfaces, pick_lan_ip_for_target, DeviceRegistry, LocalInterface,
+    execute_lan_scan, list_lan_interfaces, pick_lan_ip_for_target, probe_manual_ip,
+    validate_manual_tv_ip, DeviceRegistry, LocalInterface, UdpBeaconCache,
 };
 use heyosync_dlna::{
     decide_playback_plan, detect_ffmpeg_capabilities, probe_keyframe_ms_before, probe_media_file,
@@ -308,6 +309,8 @@ type ApprovedTvSlot = Arc<Mutex<Option<(Ipv4Addr, Arc<TvStreamClient>)>>>;
 
 struct BackendState {
     registry: Mutex<DeviceRegistry>,
+    scan_gate: Mutex<()>,
+    beacon_cache: Arc<UdpBeaconCache>,
     snapshot: Mutex<AppStateSnapshot>,
     preferred_lan_ip: Mutex<Option<Ipv4Addr>>,
     dlna_client: DlnaClient,
@@ -354,6 +357,8 @@ impl BackendState {
 
         Self {
             registry: Mutex::new(registry),
+            scan_gate: Mutex::new(()),
+            beacon_cache: UdpBeaconCache::new(),
             snapshot: Mutex::new(snapshot),
             preferred_lan_ip: Mutex::new(None),
             dlna_client: DlnaClient::new(),
@@ -385,6 +390,27 @@ impl BackendState {
     async fn emit_snapshot(&self, app: &AppHandle) {
         let snap = self.snapshot.lock().await.clone();
         let _ = app.emit("heyosync://state-patch", snap);
+    }
+
+    /// 串行防重入且不持 registry 锁执行全量局域网扫描（不阻塞投屏、播控与手动探活）
+    async fn run_lan_scan_unlocked(&self) -> Vec<TvDevice> {
+        let _scan_guard = self.scan_gate.lock().await;
+        let started = Instant::now();
+        let targets = { self.registry.lock().await.snapshot_scan_targets() };
+        let pref = *self.preferred_lan_ip.lock().await;
+        let outcome = execute_lan_scan(targets, pref, Some(self.beacon_cache.clone())).await;
+        let devices = { self.registry.lock().await.apply_scan_outcome(outcome) };
+        let online_cnt = devices.iter().filter(|d| d.online).count();
+        append_log_line(
+            "INFO",
+            "discovery",
+            &format!(
+                "局域网扫描完成: 在线 {online_cnt} 台 / 列表共 {} 台 (耗时 {} ms)",
+                devices.len(),
+                started.elapsed().as_millis()
+            ),
+        );
+        devices
     }
 
     async fn stop_all_sessions(&self) {
@@ -784,12 +810,8 @@ async fn probe_adb_port(
                             dev.adb_legacy_port = next_port;
                             snap_changed = true;
                         }
-                        if next_port.is_none()
-                            && dev.adb_tls_conn.is_none()
-                            && dev.adb_tls_pair.is_none()
-                            && dev.adb_authorized
-                        {
-                            dev.adb_authorized = false;
+                        if next_port.is_some() && !dev.online {
+                            dev.online = true;
                             snap_changed = true;
                         }
                     }
@@ -863,21 +885,38 @@ async fn adb_deploy_tv(
         }
     };
 
-    // 部署并拉起后，持久化已授权标记、刷新设备发现，并在未选设备时自动选中该电视
-    let devices = {
+    // 部署并拉起后：先持久化已授权标记，再无锁刷新全量局域网信息；若电视 App 尚在冷启动则保留刚激活的就绪态
+    {
         let mut reg = state.registry.lock().await;
-        let _ = reg.add_manual_ip(ip).await;
         reg.mark_adb_authorized(
             ip,
             (!is_tls).then_some(req.port),
             is_tls.then_some(req.port),
         );
-        reg.refresh_scan().await
+    }
+    let scanned = state.run_lan_scan_unlocked().await;
+    let devices = {
+        let already_app_online = scanned.iter().any(|d| d.ip == ip && d.app_online);
+        if already_app_online {
+            scanned
+        } else {
+            let mut reg = state.registry.lock().await;
+            reg.mark_adb_authorized(
+                ip,
+                (!is_tls).then_some(req.port),
+                is_tls.then_some(req.port),
+            );
+            reg.list()
+        }
     };
     let pref = *state.preferred_lan_ip.lock().await;
     {
         let mut snap = state.snapshot.lock().await;
-        if snap.selected_device_id.is_none() {
+        let should_select = snap.selected_device_id.is_none()
+            || snap.selected_device_id.as_ref().is_some_and(|id| {
+                !devices.iter().any(|d| &d.id == id && d.online)
+            });
+        if should_select {
             if let Some(found) = devices.iter().find(|d| d.ip == ip) {
                 snap.selected_device_id = Some(found.id.clone());
                 snap.host_lan_ip = pick_lan_ip_for_target(Some(ip), pref).map(|i| i.to_string());
@@ -942,20 +981,27 @@ async fn scan_devices(
     app: AppHandle,
     state: State<'_, BackendState>,
 ) -> Result<Vec<TvDevice>, String> {
-    let devices = {
-        let mut reg = state.registry.lock().await;
-        reg.refresh_scan().await
-    };
+    let devices = state.run_lan_scan_unlocked().await;
     let pref = *state.preferred_lan_ip.lock().await;
     {
         let mut snap = state.snapshot.lock().await;
         snap.devices = devices.clone();
-        let still_exists = snap
+        let current_selected = snap
             .selected_device_id
             .as_ref()
-            .is_some_and(|id| devices.iter().any(|d| &d.id == id));
-        if !still_exists {
-            snap.selected_device_id = devices.first().map(|d| d.id.clone());
+            .and_then(|id| devices.iter().find(|d| &d.id == id));
+        let has_any_online = devices.iter().any(|d| d.online);
+        // 待机时若未选中、已失效，或当前仅选中了离线缓存但扫描到了在线电视，则自动优选在线电视
+        let should_reselect = match current_selected {
+            None => true,
+            Some(cur) => !cur.online && has_any_online && snap.cast_mode == CastMode::Idle,
+        };
+        if should_reselect {
+            snap.selected_device_id = devices
+                .iter()
+                .find(|d| d.online)
+                .or_else(|| devices.first())
+                .map(|d| d.id.clone());
         }
         let target_ip = snap
             .selected_device_id
@@ -974,13 +1020,12 @@ async fn add_manual_ip(
     state: State<'_, BackendState>,
     ip: String,
 ) -> Result<TvDevice, String> {
-    let parsed: Ipv4Addr = ip
-        .trim()
-        .parse()
-        .map_err(|_| "请输入有效的局域网 IPv4 地址（例如 192.168.1.42）".to_string())?;
+    let parsed = validate_manual_tv_ip(&ip)?;
+    let cached_loc = { state.registry.lock().await.cached_dlna_location(parsed) };
+    let outcome = probe_manual_ip(parsed, cached_loc).await;
     let (added, devices) = {
         let mut reg = state.registry.lock().await;
-        let dev = reg.add_manual_ip(parsed).await;
+        let dev = reg.apply_manual_probe(outcome);
         (dev, reg.list())
     };
     let pref = *state.preferred_lan_ip.lock().await;
@@ -992,6 +1037,50 @@ async fn add_manual_ip(
     }
     state.emit_snapshot(&app).await;
     Ok(added)
+}
+
+#[tauri::command]
+async fn remove_device(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+    device_id: String,
+) -> Result<Vec<TvDevice>, String> {
+    {
+        let snap = state.snapshot.lock().await;
+        if snap.cast_mode != CastMode::Idle
+            && snap.selected_device_id.as_deref() == Some(device_id.as_str())
+        {
+            return Err("该电视正在投屏中，请先停止投屏后再移除".to_string());
+        }
+    }
+    let (removed, devices) = {
+        let mut reg = state.registry.lock().await;
+        let ok = reg.remove_device(&device_id);
+        (ok, reg.list())
+    };
+    if !removed {
+        return Err("未找到指定的电视设备".to_string());
+    }
+    let pref = *state.preferred_lan_ip.lock().await;
+    {
+        let mut snap = state.snapshot.lock().await;
+        snap.devices = devices.clone();
+        if snap.selected_device_id.as_deref() == Some(device_id.as_str()) {
+            snap.selected_device_id = devices
+                .iter()
+                .find(|d| d.online)
+                .or_else(|| devices.first())
+                .map(|d| d.id.clone());
+        }
+        let target_ip = snap
+            .selected_device_id
+            .as_ref()
+            .and_then(|id| devices.iter().find(|d| &d.id == id))
+            .map(|d| d.ip);
+        snap.host_lan_ip = pick_lan_ip_for_target(target_ip, pref).map(|i| i.to_string());
+    }
+    state.emit_snapshot(&app).await;
+    Ok(devices)
 }
 
 #[tauri::command]
@@ -2254,6 +2343,7 @@ pub fn run() {
             set_preferred_lan_ip,
             scan_devices,
             add_manual_ip,
+            remove_device,
             select_device,
             set_preferences,
             start_live_cast,
@@ -2289,6 +2379,12 @@ pub fn run() {
             if let Some(main_win) = app.get_webview_window(tray::MAIN_WINDOW_LABEL) {
                 tray::attach_destroy_on_close(&main_win);
             }
+
+            // 启动常驻 UDP 19839 电视存活信标监听器（事件阻塞 0 CPU 空转，兜底屏蔽 mDNS 的路由器）
+            let beacon_cache = app.state::<BackendState>().beacon_cache.clone();
+            tauri::async_runtime::spawn(async move {
+                beacon_cache.start_background();
+            });
 
             // 后台异步检测 Windows 防火墙状态并更新快照，不阻塞主窗口瞬时冷启动
             let fw_app = app.handle().clone();

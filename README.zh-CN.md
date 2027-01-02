@@ -23,7 +23,7 @@
   <img src="https://img.shields.io/badge/Video-Full--GPU%20HEVC%204K%4060-7C3AED?style=flat-square" alt="全 GPU HEVC 4K@60" />
   <img src="https://img.shields.io/badge/Audio-48kHz%20Lossless%20LPCM-0EA5E9?style=flat-square" alt="48kHz 无损 LPCM" />
   <img src="https://img.shields.io/badge/TV%20Receiver-Android%205.0%2B%20(Kotlin)-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android TV 5.0+" />
-  <img src="https://img.shields.io/badge/Portable%20ZIP-4.18%20MB-2EA44F?style=flat-square" alt="Portable ZIP 4.18 MB" />
+  <img src="https://img.shields.io/badge/Portable%20ZIP-4.22%20MB-2EA44F?style=flat-square" alt="Portable ZIP 4.22 MB" />
   <img src="https://img.shields.io/badge/TV%20APK-1.06%20MB-2EA44F?style=flat-square" alt="TV APK 1.06 MB" />
   <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" />
 </p>
@@ -47,7 +47,7 @@
 Windows 内置的 **Miracast** 强依赖电脑和电视的 Wi-Fi Direct 无线直连——台式机插网线、电视插千兆网口、或者跨越路由器有线/无线混合组网时根本无法使用；而市面上常见的投屏软件又往往臃肿（上百 MB）、充斥广告、强迫电视端装包或限制画质。
 
 **HeyoSync** 用 **Rust 原生音视频引擎 + Tauri v2 轻量外壳 + Kotlin Android TV 接收端** 从零构建，做到：
-- **极小体积**：完整绿色便携包（含桌面端与内嵌双 ABI 电视 APK）仅 **`4.18 MB`**，电视端 APK 仅 **`1.06 MB`**；
+- **极小体积**：完整绿色便携包（含桌面端与内嵌双 ABI 电视 APK）仅 **`4.22 MB`**，电视端 APK 仅 **`1.06 MB`**；
 - **极低开销**：《灵动空间》极简悬浮窗设计，关窗自动销毁 WebView2 进程，以 **`< 35 MB`** 内存静默驻留系统托盘；
 - **全能兼容**：支持免装 DLNA 原画推片、免装网页码跨端实时投屏，也提供功能更强的原生 Android TV 接收端，并支持电脑端 **纯 Rust 零依赖 ADB 一键远程安装**；
 - **双语联动**：内置 **简体中文 / English** 一键切换，且 **Android TV 接收端与网页端会根据正在连接的电脑端语言自动免重启热切换**（连首次 4 位 PIN 配对弹窗都同步生效）。
@@ -86,8 +86,9 @@ Windows 内置的 **Miracast** 强依赖电脑和电视的 Wi-Fi Direct 无线�
   - **Android 11+ / Google TV 无线调试**：完整纯 Rust 实现 **TLS 1.3 + SPAKE2** `6` 位配对码协议（支持已配对设备免配对码直连），一次性完成配对、推送安装与自动拉起。
 - **安全信任白名单**：电视接收端首次连接弹出 **4 位随机 PIN 配对码**（亦可用遥控器直接点「允许并永久信任」），拒绝局域网陌生设备误投。
 
-### 5. 🛡️ 智能网卡过滤、多语言联动与安全在线更新
-- 自动识别并剔除 **WSL / Hyper-V / Docker / VMware / Clash VPN** 等虚拟网卡，精准锁定真实物理局域网网卡，内置 6 项并发一键排查与端口毫秒级避让。
+### 5. 🛡️ 智能设备发现、原生网卡过滤与安全在线更新
+- **多协议融合发现与精准在线态**：协同流式并发 SSDP（支持单播兜底与 SSRF/体积防护）、物理网卡隔离 mDNS、常驻 **UDP `19839` 电视信标** 与 TCP `5555`/`19840` 实时探活；内置 **UPnP UDN 跨 IP 自动去重**（DHCP 换 IP 不留重影）、用户友好名保护、在线/离线明确区分与一键移除历史设备。
+- 基于 Windows 原生 `GetAdaptersAddresses` 自动剔除未连接适配器及 **WSL / Hyper-V / Docker / VMware / Clash VPN / 加速器 TAP** 虚拟网卡，精准锁定真实物理局域网网卡，内置 6 项并发一键排查与端口毫秒级避让。
 - **自动检查更新 + 镜像加速**：启动自动检查新版本并提示，支持直连 GitHub 官方源、3 个精选加速镜像及自定义 HTTPS 镜像前缀，下载后强制 **SHA-256 逐字节校验** 并自动热替换重启。
 - **全端中英双语自动跟随**：电脑端切换语言后，托盘菜单与正在连接的电视端即时热刷新，不断流、不重启。
 
@@ -106,7 +107,7 @@ Windows 内置的 **Miracast** 强依赖电脑和电视的 Wi-Fi Direct 无线�
 | **无接收端免装投屏** | ⚠️ 需电视支持 Miracast | ✅ **DLNA 推片 + 浏览器网页码双免装通道** |
 | **电视端一键远程部署（无 U 盘）** | — | ✅ **纯 Rust 5555 & Android 11+ ADB 远程装端** |
 | **全端双语自动跟随（PC → TV）** | — | ✅ **中/英实时热切换，不断流、不重启** |
-| **体量与后台资源占用** | 系统内置 | ✅ **便携包 `4.18 MB` · TV APK `1.06 MB` · 托盘 `< 35 MB`** |
+| **体量与后台资源占用** | 系统内置 | ✅ **便携包 `4.22 MB` · TV APK `1.06 MB` · 托盘 `< 35 MB`** |
 
 ---
 
@@ -116,9 +117,9 @@ HeyoSync 采用清晰的 **Rust Workspace 多 Crate 分层架构**，所有核�
 
 ```mermaid
 flowchart LR
-    subgraph Win["Windows 桌面端 · HeyoSync v0.3.0 (Rust + Tauri v2 + React 19)"]
+    subgraph Win["Windows 桌面端 · HeyoSync v0.3.1 (Rust + Tauri v2 + React 19)"]
         UI["灵动空间 UI (GSAP 3 + 双语 i18n)<br/>关窗销毁 WebView2 驻留托盘"]
-        DISC["heyosync-discovery<br/>SSDP + mDNS + 虚拟网卡过滤"]
+        DISC["heyosync-discovery<br/>SSDP + mDNS + UDP 19839 信标 + UDN 去重 + 原生网卡过滤"]
         CAP["heyosync-capture & codec<br/>DXGI/WGC → D3D11 GPU VP (~3.5 µs)<br/>MFTEnum2 HEVC 4K@60 / H.264 + BT.709 VUI<br/>WASAPI 多相 Sinc → 48kHz LPCM / AAC"]
         DLNA["heyosync-dlna (影院引擎 v2)<br/>智能 4 级决策 + 4MB Range / DirectStream<br/>CMAF fMP4 HLS + Vulkan libplacebo HDR/DV5"]
         STREAM["heyosync-stream<br/>TCP 19840/19841 + 双环抗抖动流控<br/>DWM 脏帧 VFR + WS-fMP4 网页端"]
@@ -145,18 +146,18 @@ flowchart LR
 
 ### ⚡ 实测性能、体积与端口门禁基线
 
-| 维度 | 规格 / 实测数值（`v0.3.0`） |
+| 维度 | 规格 / 实测数值（`v0.3.1`） |
 | :--- | :--- |
 | **D3D11 全 GPU 零回读缩放 + BT.709 NV12**（`2560×1440 → 1080p`） | **`~3.5 µs / 帧`**（`0` PCIe 回读） |
 | **硬件 HEVC 4K@60fps 带宽效率** | **`24 Mbps`** 4K@60 / `18 Mbps` 4K@30（同画质档较 H.264 省流 `30%–40%`） |
 | **DWM 脏帧感知 VFR 静态节能** | 静止桌面自动收敛 **`4 fps`**（省流 **`95%+`**，一动 `0 ms` 恢复 `60 fps`） |
 | **无损音频与唇音同步** | **48 kHz 16-bit 无损 LPCM `10 ms`** + 32 抽头多相 Sinc + 2 ms 交叉淡变（**`±25 ms`**） |
 | **影院引擎 v2（60GB 4K Remux）** | **智能 4 级决策** · **CMAF fMP4 HLS**（4s IDR + 24 分片流控）· **Vulkan `libplacebo`** HDR/DV5 |
-| **绿色便携发行包**（含桌面单文件 `6.58 MB` + 内嵌 TV APK） | **`4.18 MB`**（硬性门禁 `≤ 28 MB`） |
+| **绿色便携发行包**（含桌面单文件 `6.65 MB` + 内嵌 TV APK） | **`4.22 MB`**（硬性门禁 `≤ 28 MB`） |
 | **Android TV 接收端 APK**（`v0.1.8` · `armeabi-v7a` + `arm64-v8a` + R8） | **`1.06 MB`**（硬性门禁 `≤ 14 MB`，`minSdk = 21`） |
-| **桌面前端静态产物**（React 19 + GSAP + 15 品牌 SVG + 11 套 ADB 教程 + 双语） | **`479.83 KB`**（硬性门禁 `< 500 KB`） |
-| **自动化质量门禁** | **84 / 84** 全仓单元测试 · **0** Clippy 警告 · 20 轮并发硬编压测零崩溃 |
-| **核心服务端口段**（占用自动毫秒级避让） | TV 控制/数据 `19840 / 19841` · 影片 `19850~19869` · 网页端 `19870~19889` · DLNA 实时流 `19890~19909` |
+| **桌面前端静态产物**（React 19 + GSAP + 15 品牌 SVG + 11 套 ADB 教程 + 双语） | **`483.35 KB`**（硬性门禁 `< 500 KB`） |
+| **自动化质量门禁** | **94 / 94** 全仓单元测试 · **0** Clippy 警告 · 20 轮并发硬编压测零崩溃 |
+| **核心服务端口段**（占用自动毫秒级避让） | 信标 `19839` · TV 控制/数据 `19840 / 19841` · 影片 `19850~19869` · 网页端 `19870~19889` · DLNA 实时流 `19890~19909` |
 
 ---
 
@@ -166,9 +167,9 @@ flowchart LR
 
 | 发行文件 | 体积 | 适用环境与说明 | 直接下载 |
 | :--- | :---: | :--- | :---: |
-| **Windows 绿色便携包（推荐）** | `4.18 MB` | Windows 10/11 (x64)，解压即用；已内嵌电视端 APK（`v0.1.8`），支持电脑端 ADB 一键装端 | [**下载 Portable ZIP**](https://github.com/HeyoCode/HeyoSync/releases/download/v0.3.0/HeyoSync-v0.3.0-win-x64-portable.zip) |
-| **Android TV 独立接收端** | `1.06 MB` | Android 5.0+（`armeabi-v7a` + `arm64-v8a`），供未开启 ADB 时 U 盘手动安装 | [**下载 TV APK**](https://github.com/HeyoCode/HeyoSync/releases/download/v0.3.0/HeyoSync-TV-v0.3.0.apk) |
-| **SHA-256 校验清单** | `274 B` | 用于核验下载包完整性 | [**查看 SHA256SUMS.txt**](https://github.com/HeyoCode/HeyoSync/releases/download/v0.3.0/SHA256SUMS.txt) |
+| **Windows 绿色便携包（推荐）** | `4.22 MB` | Windows 10/11 (x64)，解压即用；已内嵌电视端 APK（`v0.1.8`），支持电脑端 ADB 一键装端 | [**下载 Portable ZIP**](https://github.com/HeyoCode/HeyoSync/releases/download/v0.3.1/HeyoSync-v0.3.1-win-x64-portable.zip) |
+| **Android TV 独立接收端** | `1.06 MB` | Android 5.0+（`armeabi-v7a` + `arm64-v8a`），供未开启 ADB 时 U 盘手动安装 | [**下载 TV APK**](https://github.com/HeyoCode/HeyoSync/releases/download/v0.3.1/HeyoSync-TV-v0.3.1.apk) |
+| **SHA-256 校验清单** | `274 B` | 用于核验下载包完整性 | [**查看 SHA256SUMS.txt**](https://github.com/HeyoCode/HeyoSync/releases/download/v0.3.1/SHA256SUMS.txt) |
 
 ---
 

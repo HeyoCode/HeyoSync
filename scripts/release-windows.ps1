@@ -7,7 +7,8 @@ param(
     [string]$Version = "",
     [int]$MaxApkMB = 14,
     [int]$MaxBundleMB = 28,
-    [int]$MaxFrontendKB = 500
+    [int]$MaxFrontendKB = 500,
+    [switch]$SkipApkBuild
 )
 
 $ErrorActionPreference = "Stop"
@@ -42,10 +43,24 @@ if ($GradleVerName -ne $UpdaterTvVer) {
     throw "版本一致性门禁拦截：build.gradle.kts versionName ($GradleVerName) != updater.rs EMBEDDED_TV_VERSION ($UpdaterTvVer)"
 }
 
-# 1. 构建并校验双 ARM ABI Android TV APK (<= 14 MB)
-Write-Host "`n[1/5] 构建并校验 HeyoSync TV Release APK..." -ForegroundColor Yellow
-& "$PSScriptRoot\build-embed-apk.ps1" -MaxApkSizeMB $MaxApkMB
-if ($LASTEXITCODE -ne 0) { throw "TV APK 构建或体积门禁失败" }
+# 1. 构建或校验双 ARM ABI Android TV APK (<= 14 MB)
+$EmbedApkPath = Join-Path $RepoRoot "apps\desktop\src-tauri\resources\heyosync-tv.apk"
+if ($SkipApkBuild) {
+    Write-Host "`n[1/5] 复用并校验现有内嵌 HeyoSync TV Release APK..." -ForegroundColor Yellow
+    if (-not (Test-Path $EmbedApkPath)) {
+        throw "未找到已构建的内嵌 TV APK: $EmbedApkPath，请移除 -SkipApkBuild 重新构建"
+    }
+    $ExistingApkBytes = (Get-Item $EmbedApkPath).Length
+    $ExistingApkMB = [math]::Round($ExistingApkBytes / 1MB, 2)
+    if ($ExistingApkBytes -gt ($MaxApkMB * 1MB)) {
+        throw "体积门禁拦截：内嵌 TV APK 为 $ExistingApkMB MB，超出硬性红线 $MaxApkMB MB！"
+    }
+    Write-Host "已校验内嵌 APK: $EmbedApkPath ($ExistingApkMB MB, SHA-256: $((Get-FileHash -Algorithm SHA256 $EmbedApkPath).Hash.ToLower()))" -ForegroundColor Green
+} else {
+    Write-Host "`n[1/5] 构建并校验 HeyoSync TV Release APK..." -ForegroundColor Yellow
+    & "$PSScriptRoot\build-embed-apk.ps1" -MaxApkSizeMB $MaxApkMB
+    if ($LASTEXITCODE -ne 0) { throw "TV APK 构建或体积门禁失败" }
+}
 
 # 2. 全量 Rust Clippy 零警告与 Workspace 单元测试
 Write-Host "`n[2/5] 运行 Rust Clippy 零警告检查与全量单元测试..." -ForegroundColor Yellow

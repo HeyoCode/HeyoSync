@@ -12,24 +12,40 @@ interface TvPillProps {
   onSelect: (deviceId: string) => void;
   onScan: () => void;
   onAddManualIp: (ip: string) => Promise<boolean>;
+  onRemoveDevice: (deviceId: string) => Promise<void>;
 }
 
 function getDeviceStatus(dev: TvDevice | null, isLive: boolean, isEn: boolean) {
   if (!dev) return { label: isEn ? 'No TV' : '未发现电视', dot: 'off' as const };
   if (isLive) return { label: isEn ? 'Casting' : '投屏中', dot: 'ring' as const };
+  if (!dev.online) return { label: isEn ? 'Offline' : '离线', dot: 'off' as const };
   if (dev.appOnline) return { label: isEn ? 'TV App Ready' : '增强端就绪', dot: 'ring' as const };
-  if (dev.hasTvApp && dev.adbAuthorized) return { label: isEn ? 'Wakeable' : '可唤醒', dot: 'idle' as const };
+  if (dev.hasTvApp && dev.adbAuthorized && (dev.adbLegacyPort || dev.adbTlsConn)) {
+    return { label: isEn ? 'Wakeable' : '可唤醒', dot: 'idle' as const };
+  }
   if (dev.dlnaAvTransport) return { label: isEn ? 'DLNA Ready' : 'DLNA 免装', dot: 'idle' as const };
-  if (dev.adbLegacyPort || dev.adbTlsPair) return { label: isEn ? 'ADB Ready' : '可装端', dot: 'off' as const };
-  return { label: isEn ? 'Saved' : '已记录', dot: 'off' as const };
+  if (dev.adbLegacyPort || dev.adbTlsPair || dev.adbTlsConn) {
+    return { label: isEn ? 'ADB Ready' : '可装端', dot: 'idle' as const };
+  }
+  return { label: isEn ? 'Online' : '在线', dot: 'idle' as const };
 }
 
 function getDeviceTag(dev: TvDevice, isEn: boolean): string {
   const parts: string[] = [dev.ip];
+  if (!dev.online) {
+    parts.push(isEn ? 'Offline (Saved)' : '离线 · 已保存');
+    return parts.join(' · ');
+  }
   if (dev.dlnaAvTransport) parts.push('DLNA');
-  if (dev.appOnline) parts.push(isEn ? 'TV App' : '增强端');
-  else if (dev.adbLegacyPort) parts.push(`ADB:${dev.adbLegacyPort}`);
-  else if (dev.adbTlsPair) parts.push(isEn ? 'ADB Pair' : 'ADB配对');
+  if (dev.appOnline) {
+    parts.push(dev.appVersion ? `${isEn ? 'TV App' : '增强端'} v${dev.appVersion}` : isEn ? 'TV App' : '增强端');
+  } else if (dev.adbLegacyPort) {
+    parts.push(`ADB:${dev.adbLegacyPort}`);
+  } else if (dev.adbTlsConn) {
+    parts.push(`ADB:${dev.adbTlsConn}`);
+  } else if (dev.adbTlsPair) {
+    parts.push(isEn ? 'ADB Pair' : 'ADB配对');
+  }
   return parts.join(' · ');
 }
 
@@ -41,11 +57,13 @@ export function TvPill({
   onSelect,
   onScan,
   onAddManualIp,
+  onRemoveDevice,
 }: TvPillProps) {
   const { bi, isEn } = useI18n();
   const [open, setOpen] = useState(false);
   const [manualIp, setManualIp] = useState('');
   const [adding, setAdding] = useState(false);
+  const [removingId, setRemovingId] = useState<string | null>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
 
@@ -84,6 +102,23 @@ export function TvPill({
 
   const status = getDeviceStatus(selectedDevice, isLive, isEn);
   const pillSvg = getBrandSvg(selectedDevice?.brand ?? 'generic');
+  const onlineCount = devices.filter((d) => d.online).length;
+  const offlineCount = devices.length - onlineCount;
+
+  const headSummary =
+    devices.length === 0
+      ? bi('局域网发现 0 台', '0 TVs Found')
+      : onlineCount > 0 && offlineCount === 0
+        ? bi(`局域网在线 ${onlineCount} 台`, `${onlineCount} TV(s) Online`)
+        : onlineCount > 0
+          ? bi(
+              `局域网在线 ${onlineCount} 台 · 离线 ${offlineCount}`,
+              `${onlineCount} Online · ${offlineCount} Offline`,
+            )
+          : bi(
+              `局域网在线 0 台 · 已保存 ${offlineCount}`,
+              `0 Online · ${offlineCount} Saved`,
+            );
 
   const handleManualSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -98,6 +133,16 @@ export function TvPill({
     }
   };
 
+  const handleRemove = async (deviceId: string) => {
+    if (removingId) return;
+    setRemovingId(deviceId);
+    try {
+      await onRemoveDevice(deviceId);
+    } finally {
+      setRemovingId(null);
+    }
+  };
+
   return (
     <div className="tv-pill-wrap" ref={wrapRef}>
       <button
@@ -109,8 +154,8 @@ export function TvPill({
         data-tip={
           selectedDevice
             ? bi(
-                `${selectedDevice.name} (${selectedDevice.ip}) · 点击切换或手动输入 IP`,
-                `${selectedDevice.name} (${selectedDevice.ip}) · Click to switch or enter IP`,
+                `${selectedDevice.name} (${selectedDevice.ip}) · ${status.label} · 点击切换或管理设备`,
+                `${selectedDevice.name} (${selectedDevice.ip}) · ${status.label} · Click to switch or manage`,
               )
             : bi('点击扫描局域网电视或手动输入电视 IP', 'Click to scan LAN TVs or add IP manually')
         }
@@ -128,7 +173,11 @@ export function TvPill({
         </span>
         <span className="tv-pill-stat num">
           <span className={`pulse-dot ${status.dot}`} />
-          <span>{scanning && !selectedDevice ? bi('扫描中', 'Scanning') : status.label}</span>
+          <span>
+            {scanning && (!selectedDevice || !selectedDevice.online)
+              ? bi('扫描中', 'Scanning')
+              : status.label}
+          </span>
         </span>
         <svg
           width="14"
@@ -151,7 +200,7 @@ export function TvPill({
       {open && (
         <div className="tv-popover" ref={popRef} role="dialog" aria-label={bi('局域网电视列表', 'LAN TV List')}>
           <div className="tv-pop-head">
-            <span>{bi(`局域网发现 ${devices.length} 台`, `${devices.length} TV(s) Found`)}</span>
+            <span className="num">{headSummary}</span>
             <button
               type="button"
               onClick={onScan}
@@ -189,29 +238,55 @@ export function TvPill({
               </div>
             ) : (
               devices.map((dev) => {
-                const st = getDeviceStatus(dev, isLive && selectedDevice?.id === dev.id, isEn);
+                const isSelected = selectedDevice?.id === dev.id;
+                const isDevLive = isLive && isSelected;
+                const st = getDeviceStatus(dev, isDevLive, isEn);
+                const canRemove = !isDevLive && (!dev.online || dev.pinned || dev.adbAuthorized);
                 return (
-                  <button
+                  <div
                     key={dev.id}
-                    type="button"
-                    className={`tv-option${selectedDevice?.id === dev.id ? ' selected' : ''}`}
-                    onClick={() => {
-                      onSelect(dev.id);
-                      setOpen(false);
-                    }}
+                    className={`tv-option-row${isSelected ? ' selected' : ''}${!dev.online && !isDevLive ? ' offline' : ''}`}
                   >
-                    <span className="tv-opt-left">
-                      <span
-                        className="logo-chip"
-                        dangerouslySetInnerHTML={{ __html: getBrandSvg(dev.brand) }}
-                      />
-                      <span style={{ minWidth: 0 }}>
-                        <div className="tv-opt-title">{dev.name}</div>
-                        <div className="tv-opt-tag num">{getDeviceTag(dev, isEn)}</div>
+                    <button
+                      type="button"
+                      className="tv-option-main"
+                      onClick={() => {
+                        onSelect(dev.id);
+                        setOpen(false);
+                      }}
+                    >
+                      <span className="tv-opt-left">
+                        <span
+                          className="logo-chip"
+                          dangerouslySetInnerHTML={{ __html: getBrandSvg(dev.brand) }}
+                        />
+                        <span style={{ minWidth: 0 }}>
+                          <div className="tv-opt-title">{dev.name}</div>
+                          <div className="tv-opt-tag num">{getDeviceTag(dev, isEn)}</div>
+                        </span>
                       </span>
-                    </span>
-                    <span className={`pulse-dot ${st.dot}`} />
-                  </button>
+                      <span className="tv-opt-right" title={st.label}>
+                        <span className={`tv-opt-status${dev.online || isDevLive ? '' : ' offline'}`}>
+                          {st.label}
+                        </span>
+                        <span className={`pulse-dot ${st.dot}`} />
+                      </span>
+                    </button>
+                    {canRemove && (
+                      <button
+                        type="button"
+                        className={`tv-opt-remove${!dev.online ? ' visible' : ''}`}
+                        disabled={removingId === dev.id}
+                        aria-label={bi(`移除 ${dev.name}`, `Remove ${dev.name}`)}
+                        data-tip={bi('从已保存列表中移除此设备', 'Remove saved device')}
+                        onClick={() => void handleRemove(dev.id)}
+                      >
+                        <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2">
+                          <path d="M4 4l8 8M12 4l-8 8" strokeLinecap="round" />
+                        </svg>
+                      </button>
+                    )}
+                  </div>
                 );
               })
             )}

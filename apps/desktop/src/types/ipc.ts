@@ -43,6 +43,9 @@ export interface TvDevice {
   ip: string;
   brand: BrandSlug;
   linkHint: string;
+  online: boolean;
+  udn?: string | null;
+  dlnaLocation?: string | null;
   hasTvApp: boolean;
   appOnline: boolean;
   appVersion: string | null;
@@ -299,7 +302,7 @@ export interface UpdateProgressEvent {
 }
 
 export const DEFAULT_SNAPSHOT: AppStateSnapshot = {
-  version: '0.3.0',
+  version: '0.3.1',
   hostLanIp: null,
   firewallAllowed: true,
   devices: [],
@@ -332,6 +335,7 @@ export const api = {
     invoke<string | null>('set_preferred_lan_ip', { ip }),
   scanDevices: () => invoke<TvDevice[]>('scan_devices'),
   addManualIp: (ip: string) => invoke<TvDevice>('add_manual_ip', { ip }),
+  removeDevice: (deviceId: string) => invoke<TvDevice[]>('remove_device', { deviceId }),
   selectDevice: (deviceId: string) => invoke<void>('select_device', { deviceId }),
   setPreferences: (prefs: {
     audioMode?: AudioRouteMode;

@@ -23,7 +23,7 @@
   <img src="https://img.shields.io/badge/Video-Full--GPU%20HEVC%204K%4060-7C3AED?style=flat-square" alt="Full-GPU HEVC 4K@60" />
   <img src="https://img.shields.io/badge/Audio-48kHz%20Lossless%20LPCM-0EA5E9?style=flat-square" alt="48kHz Lossless LPCM" />
   <img src="https://img.shields.io/badge/TV%20Receiver-Android%205.0%2B%20(Kotlin)-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android TV 5.0+" />
-  <img src="https://img.shields.io/badge/Portable%20ZIP-4.18%20MB-2EA44F?style=flat-square" alt="Portable ZIP 4.18 MB" />
+  <img src="https://img.shields.io/badge/Portable%20ZIP-4.22%20MB-2EA44F?style=flat-square" alt="Portable ZIP 4.22 MB" />
   <img src="https://img.shields.io/badge/TV%20APK-1.06%20MB-2EA44F?style=flat-square" alt="TV APK 1.06 MB" />
   <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" />
 </p>
@@ -47,7 +47,7 @@
 Windows built-in **Miracast** strictly depends on Wi-Fi Direct — it fails completely on wired desktops, Ethernet-connected smart TVs, or mixed Ethernet/Wi-Fi home networks. Meanwhile, commercial casting tools are often bloated (100+ MB), ad-ridden, or throttle video quality behind paywalls.
 
 **HeyoSync** is engineered from scratch with a **native Rust media engine + Tauri v2 desktop shell + Kotlin Android TV receiver**:
-- **Featherweight Footprint**: Complete portable Windows package (including the embedded dual-ABI TV APK) is only **`4.18 MB`**; the Android TV receiver APK is just **`1.06 MB`**.
+- **Featherweight Footprint**: Complete portable Windows package (including the embedded dual-ABI TV APK) is only **`4.22 MB`**; the Android TV receiver APK is just **`1.06 MB`**.
 - **Near-Zero Idle Overhead**: Closing the floating window destroys the WebView2 process completely, staying resident in the system tray at **`< 35 MB` RAM**.
 - **Zero-Install + Native Pro Receiver**: Push local 4K movies via native DLNA or mirror to any browser via Web Cast with nothing installed on the TV — or deploy our **1.06 MB** Android TV receiver in 1 click over LAN using our built-in pure-Rust ADB client.
 - **Bilingual Auto-Sync**: Full **English / 简体中文** UI — switching language on your PC **instantly hot-switches the connected Android TV receiver & Web Receiver** without interrupting playback (even on the first-time 4-digit PIN pairing dialog).
@@ -86,8 +86,9 @@ Windows built-in **Miracast** strictly depends on Wi-Fi Direct — it fails comp
   - **Android 11+ / Google TV Wireless Debugging**: Pure-Rust **TLS 1.3 + SPAKE2** 6-digit pairing code support (with pair-skip reconnect for already-paired TVs).
 - **4-Digit PIN Trust Whitelist**: First-time connections prompt a 4-digit PIN (or 1-click "Allow & Trust Forever" on the TV remote) to block unauthorized LAN casting.
 
-### 5. 🛡️ Smart NIC Filtering, Diagnostics & SHA-256 Auto-Updater
-- Automatically filters out **WSL / Hyper-V / Docker / VMware / Clash VPN** virtual adapters to lock onto your physical LAN NIC, paired with a **6-point concurrent diagnostics & auto port-avoidance engine**.
+### 5. 🛡️ Smart LAN Discovery, Native NIC Filtering & SHA-256 Auto-Updater
+- **Multi-Protocol LAN Discovery & Accurate Live Status**: Combines streaming SSDP (with unicast fallback & SSRF/size guards), physical-NIC-scoped mDNS, resident **UDP `19839` TV beacons**, and live TCP `5555`/`19840` probing — with **UPnP UDN cross-IP deduplication** (no ghost duplicates after DHCP changes), friendly-name preservation, clear online/offline states, and 1-click saved device removal.
+- Automatically filters out disconnected adapters and **WSL / Hyper-V / Docker / VMware / Clash VPN / TAP accelerator** virtual NICs via Windows native `GetAdaptersAddresses`, paired with a **6-point concurrent diagnostics & auto port-avoidance engine**.
 - **Auto-Update with Optional Mirror Acceleration**: Automatically checks GitHub Releases on startup, supports direct GitHub downloads, 3 curated acceleration mirrors, or custom `https://` prefixes — with **mandatory byte-for-byte SHA-256 verification** and automatic rollback protection.
 
 ---
@@ -105,7 +106,7 @@ Windows built-in **Miracast** strictly depends on Wi-Fi Direct — it fails comp
 | **Zero-Install TV Compatibility** | ⚠️ Requires Miracast TV | ✅ **Native DLNA Push + Browser Web Cast** |
 | **1-Click Remote TV App Install** | — | ✅ **Pure-Rust 5555 & Android 11+ ADB Deploy** |
 | **Bilingual Auto-Sync (PC → TV)** | — | ✅ **Live EN / 简体中文 Sync Without Interrupting Cast** |
-| **Footprint & Tray RAM** | Built-in | ✅ **ZIP `4.18 MB` · APK `1.06 MB` · Tray `< 35 MB`** |
+| **Footprint & Tray RAM** | Built-in | ✅ **ZIP `4.22 MB` · APK `1.06 MB` · Tray `< 35 MB`** |
 
 ---
 
@@ -115,9 +116,9 @@ HeyoSync is organized as a modular **Rust Workspace** with clean separation acro
 
 ```mermaid
 flowchart LR
-    subgraph Win["Windows Desktop · HeyoSync v0.3.0 (Rust + Tauri v2 + React 19)"]
+    subgraph Win["Windows Desktop · HeyoSync v0.3.1 (Rust + Tauri v2 + React 19)"]
         UI["Spatial UI (GSAP 3 + Bilingual i18n)<br/>Destroys WebView2 on Close → Tray"]
-        DISC["heyosync-discovery<br/>SSDP + mDNS + Virtual NIC Filter"]
+        DISC["heyosync-discovery<br/>SSDP + mDNS + UDP 19839 Beacon + UDN Dedup + Native NIC Filter"]
         CAP["heyosync-capture & codec<br/>DXGI/WGC → D3D11 GPU VP (~3.5 µs)<br/>MFTEnum2 HEVC 4K@60 / H.264 + BT.709 VUI<br/>WASAPI Polyphase Sinc → 48kHz LPCM / AAC"]
         DLNA["heyosync-dlna (Cinema Engine v2)<br/>4-Tier Planner + 4MB HTTP Range / DirectStream<br/>CMAF fMP4 HLS + Vulkan libplacebo HDR/DV5"]
         STREAM["heyosync-stream<br/>TCP 19840/19841 + Dual-Loop Congestion<br/>DWM Dirty-Frame VFR + WS-fMP4 Web Receiver"]
@@ -144,18 +145,18 @@ flowchart LR
 
 ### ⚡ Performance, Footprint & Port Baselines
 
-| Metric | Specification / Measured (`v0.3.0`) |
+| Metric | Specification / Measured (`v0.3.1`) |
 | :--- | :--- |
 | **D3D11 GPU Zero-Copy Scale + BT.709 NV12** (`2560×1440 → 1080p`) | **`~3.5 µs / frame`** (`0` PCIe readback) |
 | **Hardware HEVC 4K@60fps Efficiency** | **`24 Mbps`** 4K@60 / `18 Mbps` 4K@30 (`30%–40%` lower bandwidth vs H.264) |
 | **Static Desktop VFR Bandwidth Saving** | Auto-converges to **`4 fps`** (**`95%+`** idle traffic saved, `0 ms` wake to `60 fps`) |
 | **Lossless Audio & Lip-Sync** | **48 kHz 16-bit LPCM `10 ms`** + 32-tap Polyphase Sinc + 2 ms cross-fade (**`±25 ms`**) |
 | **Cinema Engine v2 (60GB 4K Remux)** | **4-Tier Auto Planner** · **CMAF fMP4 HLS** (4s IDR + 24-seg throttle) · **Vulkan `libplacebo`** HDR/DV5 |
-| **Windows Portable ZIP** (Desktop `6.58 MB` + Embedded TV APK) | **`4.18 MB`** (Budget `≤ 28 MB`) |
+| **Windows Portable ZIP** (Desktop `6.65 MB` + Embedded TV APK) | **`4.22 MB`** (Budget `≤ 28 MB`) |
 | **Android TV APK** (`v0.1.8` · `armeabi-v7a` + `arm64-v8a` + R8) | **`1.06 MB`** (Budget `≤ 14 MB`, `minSdk = 21`) |
-| **Desktop Web Assets** (React 19 + GSAP + 15 Brand SVGs + 11 ADB Guides + i18n) | **`479.83 KB`** (Budget `< 500 KB`) |
-| **Quality Gate** | **84 / 84** workspace tests · **0** Clippy warnings · 20-round multi-threaded MFT stress tested |
-| **Service Port Ranges** (Auto-Avoids Conflicts) | TV Ctrl/Media `19840 / 19841` · Cinema `19850–19869` · Web `19870–19889` · DLNA Live `19890–19909` |
+| **Desktop Web Assets** (React 19 + GSAP + 15 Brand SVGs + 11 ADB Guides + i18n) | **`483.35 KB`** (Budget `< 500 KB`) |
+| **Quality Gate** | **94 / 94** workspace tests · **0** Clippy warnings · 20-round multi-threaded MFT stress tested |
+| **Service Port Ranges** (Auto-Avoids Conflicts) | Beacon `19839` · TV Ctrl/Media `19840 / 19841` · Cinema `19850–19869` · Web `19870–19889` · DLNA Live `19890–19909` |
 
 ---
 
@@ -165,9 +166,9 @@ Visit the **[GitHub Releases Latest Page](https://github.com/HeyoCode/HeyoSync/r
 
 | Release Asset | Size | Notes | Direct Download |
 | :--- | :---: | :--- | :---: |
-| **Windows Portable ZIP (Recommended)** | `4.18 MB` | Windows 10/11 (x64), extract & run; includes embedded TV APK (`v0.1.8`) for 1-click ADB deploy | [**Download Portable ZIP**](https://github.com/HeyoCode/HeyoSync/releases/download/v0.3.0/HeyoSync-v0.3.0-win-x64-portable.zip) |
-| **Android TV Standalone APK** | `1.06 MB` | Android 5.0+ (`armeabi-v7a` + `arm64-v8a`) for manual USB sideloading if ADB is disabled | [**Download TV APK**](https://github.com/HeyoCode/HeyoSync/releases/download/v0.3.0/HeyoSync-TV-v0.3.0.apk) |
-| **SHA-256 Checksums** | `274 B` | Verify download integrity | [**View SHA256SUMS.txt**](https://github.com/HeyoCode/HeyoSync/releases/download/v0.3.0/SHA256SUMS.txt) |
+| **Windows Portable ZIP (Recommended)** | `4.22 MB` | Windows 10/11 (x64), extract & run; includes embedded TV APK (`v0.1.8`) for 1-click ADB deploy | [**Download Portable ZIP**](https://github.com/HeyoCode/HeyoSync/releases/download/v0.3.1/HeyoSync-v0.3.1-win-x64-portable.zip) |
+| **Android TV Standalone APK** | `1.06 MB` | Android 5.0+ (`armeabi-v7a` + `arm64-v8a`) for manual USB sideloading if ADB is disabled | [**Download TV APK**](https://github.com/HeyoCode/HeyoSync/releases/download/v0.3.1/HeyoSync-TV-v0.3.1.apk) |
+| **SHA-256 Checksums** | `274 B` | Verify download integrity | [**View SHA256SUMS.txt**](https://github.com/HeyoCode/HeyoSync/releases/download/v0.3.1/SHA256SUMS.txt) |
 
 ---
 
