@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use tokio::sync::Mutex;
 
-const EMBEDDED_TV_VERSION_CODE: u32 = 9;
+const EMBEDDED_TV_VERSION_CODE: u32 = 10;
 
 /// 本地影片直推后端（透明支持免装 DLNA 与 HeyoSync TV Media3 增强端）
 enum MediaTransport {
@@ -72,6 +72,10 @@ struct ActiveMediaSession {
     last_bytes_sent: u64,
     last_speed_ts: Instant,
     last_speed_mbs: f32,
+    target_ip: Ipv4Addr,
+    pushed_at: Instant,
+    firewall_allowed_at_push: bool,
+    last_logged_player_err: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,7 +156,7 @@ impl ActiveMediaSession {
         if let Some(ref vc) = self.probe.video_codec {
             parts.push(vc.to_uppercase());
         }
-        if let (Some(w), Some(h)) = (self.probe.width, self.probe.height) {
+        if let Some((w, h)) = self.probe.effective_display_dims() {
             parts.push(format!("{w}×{h}"));
         }
         if self.probe.is_10bit_or_hdr {
@@ -201,6 +205,8 @@ impl ActiveMediaSession {
             selected_audio_index: self.audio_index,
             subtitle_tracks,
             resume_sec: self.resume_sec,
+            firewall_allowed: self.firewall_allowed_at_push,
+            server_port: self.server.port(),
         }
     }
 }
@@ -233,6 +239,8 @@ pub struct MediaSessionDto {
     pub selected_audio_index: usize,
     pub subtitle_tracks: Vec<MediaSubtitleOption>,
     pub resume_sec: Option<u64>,
+    pub firewall_allowed: bool,
+    pub server_port: u16,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -244,6 +252,14 @@ pub struct MediaPositionDto {
     pub volume: Option<u8>,
     pub buffered_pct: u8,
     pub player_error: Option<String>,
+    #[serde(default)]
+    pub player_error_code: Option<String>,
+    #[serde(default)]
+    pub encoder_label: Option<String>,
+    #[serde(default)]
+    pub request_count: u64,
+    #[serde(default)]
+    pub firewall_allowed: bool,
     pub speed_mbs: f32,
     pub total_sent_bytes: u64,
     pub active_streams: usize,
@@ -1354,41 +1370,29 @@ async fn push_local_media(
     .ok_or_else(|| "请先选择一台局域网电视".to_string())?;
 
     let requested_mode = transcode_mode.unwrap_or(MediaTranscodeMode::Auto);
-    let caps = tokio::task::spawn_blocking(detect_ffmpeg_capabilities)
-        .await
-        .unwrap_or(FfmpegCapabilities {
-            available: false,
-            ffmpeg_path: None,
-            ffprobe_path: None,
-            video_encoder: String::new(),
-            is_hardware: false,
-            cuda_full_pipeline: false,
-            hdr_tonemap_filter: false,
-            hevc_encoder: None,
-            hevc_10bit: false,
-            vulkan_libplacebo: false,
-            vulkan_libplacebo_hevc: false,
-        });
-    if !matches!(
-        requested_mode,
-        MediaTranscodeMode::Auto | MediaTranscodeMode::Direct
-    ) && !caps.available
-    {
-        return Err("本机未检测到 ffmpeg，无法开启兼容转码（请安装 ffmpeg 或使用原画直推）".to_string());
-    }
 
     // 1. 前置校验本地文件与物理网卡，避免在无效路径/无网卡/PIN 弹窗时误杀当前正在播放的旧会话
-    if !Path::new(&video_path).is_file() {
-        return Err("所选本地视频文件不存在或无法读取".to_string());
-    }
+    let file_meta = tokio::fs::metadata(&video_path)
+        .await
+        .ok()
+        .filter(|m| m.is_file())
+        .ok_or_else(|| "所选本地视频文件不存在或无法读取".to_string())?;
+    let file_size = file_meta.len();
+
     let pref = *state.preferred_lan_ip.lock().await;
     let lan_ip = pick_lan_ip_for_target(Some(dev.ip), pref)
         .ok_or_else(|| "未检测到可用的物理局域网网卡 IP".to_string())?;
 
-    // 2. 同设备影院换片/切模式优先原地复用健康 TCP 长连接（零踢连、零能力重扫、零断连误报、零 ffprobe 期 404 遮罩）
+    // 2. 高性能并发起播流水线：
+    //    将「本机 FFmpeg 能力读取」、「当前目录防火墙规则实时核验」、「ffprobe 影片元数据探测」与「TV 连接/复用握手」并行执行
+    let caps_fut = tokio::task::spawn_blocking(detect_ffmpeg_capabilities);
+    let fw_fut = tokio::task::spawn_blocking(firewall::check_firewall_status);
+    let vp_for_probe = video_path.clone();
+    let probe_fut = async move { probe_media_file(Path::new(&vp_for_probe), file_size).await };
+
     let mut reused_tv_conn = false;
     let mut connected_tv: Option<Arc<TvStreamClient>> = None;
-    if dev.app_online || dev.has_tv_app {
+    let (caps_res, fw_res, probe) = if dev.app_online || dev.has_tv_app {
         let existing_same_tv = {
             let guard = state.active_media.lock().await;
             guard.as_ref().and_then(|m| match &m.transport {
@@ -1403,6 +1407,7 @@ async fn push_local_media(
         if let Some(reused) = existing_same_tv {
             reused_tv_conn = true;
             connected_tv = Some(reused);
+            tokio::join!(caps_fut, fw_fut, probe_fut)
         } else {
             // 若当前正在实时画面投屏（可能连着同一台电视），先优雅停掉实时投屏释放音频与旧连接，杜绝建新连踢旧连误报断连
             let has_live = { state.active_live.lock().await.is_some() };
@@ -1410,16 +1415,43 @@ async fn push_local_media(
                 state.stop_all_sessions().await;
                 state.emit_snapshot(&app).await;
             }
-            match state.connect_or_wake_tv(&app, &dev, pin.as_deref()).await {
+            let (tv_res, c_res, f_res, prb) = tokio::join!(
+                state.connect_or_wake_tv(&app, &dev, pin.as_deref()),
+                caps_fut,
+                fw_fut,
+                probe_fut
+            );
+            match tv_res {
                 Ok(client) => connected_tv = Some(client),
                 Err(e) if e == "PIN_REQUIRED" || e.starts_with("PIN_WRONG:") => return Err(e),
                 Err(_) if dev.dlna_av_transport.is_some() => {}
                 Err(e) => return Err(e),
             }
+            (c_res, f_res, prb)
         }
+    } else {
+        tokio::join!(caps_fut, fw_fut, probe_fut)
+    };
+
+    let caps = caps_res.unwrap_or_default();
+    if !matches!(
+        requested_mode,
+        MediaTranscodeMode::Auto | MediaTranscodeMode::Direct
+    ) && !caps.available
+    {
+        return Err("本机未检测到 ffmpeg，无法开启兼容转码（请安装 ffmpeg 或使用原画直推）".to_string());
     }
 
-    // 3. 若非同设备原地复用，此时正式停掉旧会话；同设备复用则保留旧影片继续播直至新服与 ffprobe 全部就绪后无缝切换！
+    let fw_allowed = match fw_res {
+        Ok(fw) => {
+            let mut snap = state.snapshot.lock().await;
+            snap.firewall_allowed = fw.allowed;
+            fw.allowed
+        }
+        Err(_) => state.snapshot.lock().await.firewall_allowed,
+    };
+
+    // 3. 若非同设备原地复用，此时正式停掉旧会话；同设备复用则保留旧影片继续播直至新服全部就绪后无缝切换！
     if !reused_tv_conn {
         state.stop_all_sessions().await;
     }
@@ -1466,7 +1498,6 @@ async fn push_local_media(
         }
     };
 
-    let probe = probe_media_file(Path::new(&video_path), handle.size_bytes).await;
     server
         .set_video_probe_meta(&handle.video_token, &probe)
         .await;
@@ -1474,19 +1505,19 @@ async fn push_local_media(
     let chosen_audio = audio_index.unwrap_or(0);
     let stream_rev = 1u32;
 
-    // 4. 基于电视真实硬件画像 + 影片 FFprobe 元数据 + 本机 GPU 能力执行智能 4 级决策
+    // 4. 基于电视真实点播硬件画像（优先消费 TV v0.1.9+ 未阉割的 vod_* 4K 能力）+ 影片 FFprobe 元数据 + 本机 GPU 能力执行智能 4 级决策
     let tv_caps = connected_tv.as_ref().map(|c| {
         let ack = &c.hello_ack;
         TvMediaCaps {
             supports_hls: ack.supports_hls,
             supports_hevc: ack.supports_hevc,
-            hevc_main10: ack.hevc_main10,
+            hevc_main10: ack.vod_hevc_main10.unwrap_or(ack.hevc_main10),
             supports_hdr10: ack.supports_hdr10,
             supports_dolby_vision: ack.supports_dolby_vision,
-            max_avc_width: ack.max_width.unwrap_or(1920),
-            max_avc_height: ack.max_height.unwrap_or(1080),
-            max_hevc_width: ack.hevc_max_width.unwrap_or(0),
-            max_hevc_height: ack.hevc_max_height.unwrap_or(0),
+            max_avc_width: ack.vod_max_width.or(ack.max_width).unwrap_or(1920),
+            max_avc_height: ack.vod_max_height.or(ack.max_height).unwrap_or(1080),
+            max_hevc_width: ack.vod_hevc_max_width.or(ack.hevc_max_width).unwrap_or(0),
+            max_hevc_height: ack.vod_hevc_max_height.or(ack.hevc_max_height).unwrap_or(0),
             total_ram_mb: ack.total_ram_mb,
             audio_codecs: ack.audio_ext.clone(),
         }
@@ -1495,7 +1526,7 @@ async fn push_local_media(
     let effective_mode = plan.effective_mode;
     let encoder_label = plan.label.clone();
 
-    // 5. 按决策协议组装推送地址与标准化 UTF-8 WebVTT 字幕（DirectStream 非 0 起点探测真实前向关键帧毫秒对齐字幕防抢跑）
+    // 5. 按决策协议组装推送地址与标准化 UTF-8 WebVTT 字幕（VodHls 创建即触发后台首片预热，与电视初始化并行！）
     let (target_url, target_mime, target_size) = match plan.protocol {
         StreamProtocol::HttpRange => (handle.video_url.clone(), handle.mime, handle.size_bytes),
         StreamProtocol::VodHls => {
@@ -1503,7 +1534,10 @@ async fn push_local_media(
                 .create_hls_session(&handle.video_token, plan.clone(), chosen_audio, base_offset)
                 .await
             {
-                Ok((master_url, _hls_sess)) => (master_url, "application/vnd.apple.mpegurl", 0),
+                Ok((master_url, hls_sess)) => {
+                    hls_sess.spawn_warmup();
+                    (master_url, "application/vnd.apple.mpegurl", 0)
+                }
                 Err(err) => {
                     if !reused_tv_conn {
                         if let Some(c) = connected_tv.take() {
@@ -1692,6 +1726,10 @@ async fn push_local_media(
         last_bytes_sent: 0,
         last_speed_ts: Instant::now(),
         last_speed_mbs: 0.0,
+        target_ip: dev.ip,
+        pushed_at: Instant::now(),
+        firewall_allowed_at_push: fw_allowed,
+        last_logged_player_err: None,
     };
     let dto = session.build_dto();
     *state.active_media.lock().await = Some(session);
@@ -1743,7 +1781,7 @@ async fn control_media(
                 }
             }
             let clamped = clamp_transcode_seek_sec(cur_sec, session.probe.duration_sec);
-            let (next_master, _sess) = session
+            let (next_master, hls_sess) = session
                 .server
                 .create_hls_session(
                     &session.handle.video_token,
@@ -1752,6 +1790,7 @@ async fn control_media(
                     clamped,
                 )
                 .await?;
+            hls_sess.spawn_warmup();
             session.audio_index = idx;
             session.play_url = next_master.clone();
             session.last_known_pos_sec = clamped;
@@ -1923,8 +1962,95 @@ async fn control_media(
     Ok(())
 }
 
+/// 影院播放期实时健康诊断：
+/// 1) 推片满 3.5 秒（或电视已报错）但本机 HTTP 服收到 `0` 个请求 → 100% 确诊为防火墙入站拦截或路由器 AP 隔离（无需干等 18 秒）；
+/// 2) 为未升级 v0.1.9 的旧版电视补齐结构化 `player_error_code`，并智能修正其硬编码的“60GB 原盘请切兼容转码”失真提示。
+#[allow(clippy::too_many_arguments)]
+fn evaluate_cinema_playback_health(
+    elapsed: Duration,
+    transport_state: &str,
+    raw_error: Option<&str>,
+    raw_error_code: Option<&str>,
+    request_count: u64,
+    bytes_sent: u64,
+    file_size_bytes: u64,
+    mode: MediaTranscodeMode,
+    firewall_allowed: bool,
+    bind_ip: Ipv4Addr,
+    server_port: u16,
+    target_tv_ip: Ipv4Addr,
+) -> Option<(String, String)> {
+    let upper_state = transport_state.to_ascii_uppercase();
+    let not_playing_yet = !upper_state.contains("PLAY") && !upper_state.contains("PAUSE");
+
+    if request_count == 0
+        && (raw_error.is_some() || (elapsed >= Duration::from_millis(3500) && not_playing_yet))
+    {
+        let msg = if !firewall_allowed {
+            format!(
+                "电视未能连入本机媒体端口 {server_port}（收到 0 个请求）：当前目录程序尚未放行 Windows 防火墙，请点击右侧「一键放行并重播」"
+            )
+        } else {
+            format!(
+                "电视 ({target_tv_ip}) 未能连入本机 {bind_ip}:{server_port}（收到 0 个请求）：请检查路由器 AP 隔离/访客网络或第三方安全软件防火墙"
+            )
+        };
+        return Some(("network_blocked".to_string(), msg));
+    }
+
+    let err_text = raw_error?;
+    let lower = err_text.to_ascii_lowercase();
+
+    let inferred_code = if let Some(c) = raw_error_code.filter(|s| !s.is_empty()) {
+        c.to_string()
+    } else if err_text.contains("音轨") || lower.contains("audio") {
+        "audio_unsupported".to_string()
+    } else if err_text.contains("防火墙")
+        || err_text.contains("无法连入")
+        || lower.contains("cannot connect")
+    {
+        "network_blocked".to_string()
+    } else if lower.contains("http 5") || err_text.contains("转码服务") {
+        "transcode_failed".to_string()
+    } else if err_text.contains("硬件不支持")
+        || err_text.contains("封装")
+        || err_text.contains("内存不足")
+        || lower.contains("video format")
+        || lower.contains("container")
+        || lower.contains("memory")
+    {
+        "video_or_container_unsupported".to_string()
+    } else {
+        "other".to_string()
+    };
+
+    // 纠偏旧版 TV v0.1.8 硬编码的“60GB 原盘…请切换兼容转码”失真文案
+    if err_text.contains("60GB 高码率原盘")
+        || (lower.contains("timed out") && lower.contains("switch to compatible transcode"))
+    {
+        if mode != MediaTranscodeMode::Direct {
+            return Some((
+                "transcode_failed".to_string(),
+                format!(
+                    "局域网读取或本机转码分片超时（已收 {request_count} 次请求 · 已发 {:.1} MB），可点击右侧试播「原画」或打开「体检排查」",
+                    bytes_sent as f64 / 1_048_576.0
+                ),
+            ));
+        }
+        if file_size_bytes < 2 * 1024 * 1024 * 1024 {
+            return Some((
+                "other".to_string(),
+                "局域网读取超时或无线传输抖动，请检查电视与电脑网络连接稳定性".to_string(),
+            ));
+        }
+    }
+
+    Some((inferred_code, err_text.to_string()))
+}
+
 #[tauri::command]
 async fn get_media_position(state: State<'_, BackendState>) -> Result<MediaPositionDto, String> {
+    let fw_allowed = { state.snapshot.lock().await.firewall_allowed };
     let mut guard = state.active_media.lock().await;
     let session = guard
         .as_mut()
@@ -1932,6 +2058,10 @@ async fn get_media_position(state: State<'_, BackendState>) -> Result<MediaPosit
 
     // 计算服务端实时向电视推送文件的局域网真实速率（MB/s）
     let xfer = session.server.transfer_snapshot();
+    let live_encoder_label = session
+        .server
+        .active_encoder_label()
+        .unwrap_or_else(|| session.encoder_label.clone());
     let now = Instant::now();
     let dt = now.duration_since(session.last_speed_ts).as_secs_f32();
     if dt >= 0.45 {
@@ -1979,6 +2109,7 @@ async fn get_media_position(state: State<'_, BackendState>) -> Result<MediaPosit
     };
 
     let mut has_live_telemetry = false;
+    let mut raw_err_code: Option<String> = None;
     let mut dto = match &session.transport {
         MediaTransport::HeyoSyncTv { client } => {
             if let Some(tel) = client.latest_telemetry().await {
@@ -2006,6 +2137,10 @@ async fn get_media_position(state: State<'_, BackendState>) -> Result<MediaPosit
                     .get("player_error")
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
+                raw_err_code = tel
+                    .get("player_error_code")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
                 let tv_sub_tracks = parse_tv_tracks(&tel, "sub_tracks");
                 let tv_audio_tracks = parse_tv_tracks(&tel, "audio_tracks");
                 MediaPositionDto {
@@ -2015,6 +2150,10 @@ async fn get_media_position(state: State<'_, BackendState>) -> Result<MediaPosit
                     volume: Some(100),
                     buffered_pct,
                     player_error,
+                    player_error_code: None,
+                    encoder_label: Some(live_encoder_label.clone()),
+                    request_count: xfer.request_count,
+                    firewall_allowed: fw_allowed,
                     speed_mbs,
                     total_sent_bytes: xfer.bytes_sent,
                     active_streams: xfer.active_streams,
@@ -2031,6 +2170,10 @@ async fn get_media_position(state: State<'_, BackendState>) -> Result<MediaPosit
                     volume: Some(100),
                     buffered_pct: 0,
                     player_error: None,
+                    player_error_code: None,
+                    encoder_label: Some(live_encoder_label.clone()),
+                    request_count: xfer.request_count,
+                    firewall_allowed: fw_allowed,
                     speed_mbs,
                     total_sent_bytes: xfer.bytes_sent,
                     active_streams: xfer.active_streams,
@@ -2062,6 +2205,10 @@ async fn get_media_position(state: State<'_, BackendState>) -> Result<MediaPosit
                 volume: info.volume,
                 buffered_pct: 0,
                 player_error: None,
+                player_error_code: None,
+                encoder_label: Some(live_encoder_label),
+                request_count: xfer.request_count,
+                firewall_allowed: fw_allowed,
                 speed_mbs,
                 total_sent_bytes: xfer.bytes_sent,
                 active_streams: xfer.active_streams,
@@ -2072,6 +2219,35 @@ async fn get_media_position(state: State<'_, BackendState>) -> Result<MediaPosit
             }
         }
     };
+
+    // 执行 3.5s 零入站请求自检与错误分类纠偏
+    let mut err_to_record: Option<String> = None;
+    if let Some((err_code, err_msg)) = evaluate_cinema_playback_health(
+        session.pushed_at.elapsed(),
+        &dto.transport_state,
+        dto.player_error.as_deref(),
+        raw_err_code.as_deref(),
+        xfer.request_count,
+        xfer.bytes_sent,
+        session.handle.size_bytes,
+        session.mode,
+        fw_allowed,
+        session.server.bind_ip(),
+        session.server.port(),
+        session.target_ip,
+    ) {
+        if dto.transport_state.eq_ignore_ascii_case("BUFFERING") {
+            dto.transport_state = "ERROR".to_string();
+        }
+        if session.last_logged_player_err.as_deref() != Some(err_msg.as_str()) {
+            session.last_logged_player_err = Some(err_msg.clone());
+            err_to_record = Some(err_msg.clone());
+        }
+        dto.player_error_code = Some(err_code);
+        dto.player_error = Some(err_msg);
+    } else if dto.transport_state.eq_ignore_ascii_case("PLAYING") {
+        session.last_logged_player_err = None;
+    }
 
     // 拖动进度条 / 切音轨后的 1.6s 保护窗口内抑制滞后遥测回弹；
     // 仅在收到真实非 BUFFERING 遥测并命中目标区间后才提前解除，绝不被 latest_telemetry==None 占位分支自毁！
@@ -2100,8 +2276,11 @@ async fn get_media_position(state: State<'_, BackendState>) -> Result<MediaPosit
             ));
         }
     }
-    // 先释放 active_media 锁再在阻塞线程池写断点，避免磁盘抖动卡死异步播控
+    // 先释放 active_media 锁再写日志与断点，避免磁盘抖动或锁嵌套卡死异步播控
     drop(guard);
+    if let Some(ref err_msg) = err_to_record {
+        state.record_failure("cinema-play", err_msg).await;
+    }
     if let Some((vp, sz, pos, dur)) = pending_resume_save {
         tokio::task::spawn_blocking(move || {
             resume::save_resume_position(&vp, sz, pos, dur);
@@ -2386,6 +2565,11 @@ pub fn run() {
                 beacon_cache.start_background();
             });
 
+            // 后台预热本机 FFmpeg / GPU 硬件编码探针缓存，确保首次拖入影片时 0ms 瞬时命中
+            tauri::async_runtime::spawn(async move {
+                let _ = tokio::task::spawn_blocking(detect_ffmpeg_capabilities).await;
+            });
+
             // 后台异步检测 Windows 防火墙状态并更新快照，不阻塞主窗口瞬时冷启动
             let fw_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -2644,5 +2828,88 @@ mod tests {
             res.error_kind.as_deref(),
             Some("timeout") | Some("unreachable")
         ));
+    }
+
+    #[test]
+    fn cinema_health_diagnoses_zero_request_firewall_ap_isolation_and_rewrites_legacy_60gb_msg() {
+        let host_ip = Ipv4Addr::new(192, 168, 5, 10);
+        let tv_ip = Ipv4Addr::new(192, 168, 5, 27);
+
+        // 1. 满 3.5 秒收到 0 个请求且当前目录未放行防火墙 → 立即确诊防火墙拦截，无需干等 18 秒
+        let (code_fw, msg_fw) = evaluate_cinema_playback_health(
+            Duration::from_millis(3600),
+            "BUFFERING",
+            None,
+            None,
+            0,
+            0,
+            35_300_000,
+            MediaTranscodeMode::Compat1080p,
+            false,
+            host_ip,
+            19851,
+            tv_ip,
+        )
+        .expect("3.5s 零请求应立即输出防火墙诊断");
+        assert_eq!(code_fw, "network_blocked");
+        assert!(msg_fw.contains("19851"));
+        assert!(msg_fw.contains("一键放行并重播"));
+
+        // 2. 满 3.5 秒收到 0 个请求但 Windows 防火墙已放行 → 确诊路由器 AP 隔离或第三方防火墙
+        let (code_ap, msg_ap) = evaluate_cinema_playback_health(
+            Duration::from_millis(3600),
+            "BUFFERING",
+            None,
+            None,
+            0,
+            0,
+            35_300_000,
+            MediaTranscodeMode::Direct,
+            true,
+            host_ip,
+            19850,
+            tv_ip,
+        )
+        .expect("3.5s 零请求应输出 AP 隔离诊断");
+        assert_eq!(code_ap, "network_blocked");
+        assert!(msg_ap.contains("AP 隔离"));
+
+        // 3. 尚未满 3.5 秒且无报错时不误报
+        assert!(evaluate_cinema_playback_health(
+            Duration::from_millis(1200),
+            "BUFFERING",
+            None,
+            None,
+            0,
+            0,
+            35_300_000,
+            MediaTranscodeMode::Direct,
+            false,
+            host_ip,
+            19851,
+            tv_ip,
+        )
+        .is_none());
+
+        // 4. 旧版 TV v0.1.8 在 1080p 兼容模式 + 35.3MB 小文件下仍报“60GB 高码率原盘…请切换兼容转码”时自动纠偏
+        let (code_legacy, msg_legacy) = evaluate_cinema_playback_health(
+            Duration::from_secs(19),
+            "ERROR",
+            Some("局域网拉流超时或带宽不足（60GB 高码率原盘易超出百兆网口上限），请在电脑端切换「兼容转码」"),
+            None,
+            2,
+            4096,
+            35_300_000,
+            MediaTranscodeMode::Compat1080p,
+            true,
+            host_ip,
+            19850,
+            tv_ip,
+        )
+        .expect("旧版失真文案应被纠偏");
+        assert_eq!(code_legacy, "transcode_failed");
+        assert!(!msg_legacy.contains("60GB 高码率原盘"));
+        assert!(msg_legacy.contains("本机转码分片超时"));
+        assert!(msg_legacy.contains("原画"));
     }
 }

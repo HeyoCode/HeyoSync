@@ -19,9 +19,9 @@ interface AboutUpdateModalProps {
 
 const FALLBACK_META: AppMetaInfo = {
   appName: 'HeyoSync',
-  version: '0.3.1',
-  embeddedTvVersion: '0.1.8',
-  embeddedTvVersionCode: 9,
+  version: '0.3.2',
+  embeddedTvVersion: '0.1.9',
+  embeddedTvVersionCode: 10,
   author: 'Heyo',
   license: 'MIT License',
   githubRepoUrl: 'https://github.com/HeyoCode/HeyoSync',

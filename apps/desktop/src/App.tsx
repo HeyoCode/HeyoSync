@@ -769,17 +769,19 @@ export function App() {
     }
   };
 
-  const handleFixFirewall = async () => {
+  const handleFixFirewall = useCallback(async (): Promise<boolean> => {
     setFixingFw(true);
     try {
       const st = await api.checkAndFixFirewall(true);
       showToast(st.message, !st.allowed);
+      return st.allowed;
     } catch (err) {
       showToast(String(err), true);
+      return false;
     } finally {
       setFixingFw(false);
     }
-  };
+  }, [showToast]);
 
   const handleChangePrefs = async (prefs: {
     audioMode?: AudioRouteMode;
@@ -1026,6 +1028,10 @@ export function App() {
               onCustomSubChange={setCinemaCustomSub}
               dragHover={dragHover}
               pushing={pushing}
+              firewallAllowed={snapshot.firewallAllowed}
+              fixingFirewall={fixingFw}
+              onFixFirewall={handleFixFirewall}
+              onOpenDiagnostics={openDiagnostics}
               onBack={() => setView('home')}
               onPushFile={handlePushFile}
               onStopMedia={handleStopSession}

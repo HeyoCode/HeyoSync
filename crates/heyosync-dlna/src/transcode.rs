@@ -80,7 +80,7 @@ pub enum TranscodeBackend {
     CpuSafe,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FfmpegCapabilities {
     pub available: bool,
@@ -89,6 +89,8 @@ pub struct FfmpegCapabilities {
     pub video_encoder: String,
     pub is_hardware: bool,
     pub cuda_full_pipeline: bool,
+    #[serde(default)]
+    pub cuda_hevc_pipeline: bool,
     #[serde(default)]
     pub hdr_tonemap_filter: bool,
     #[serde(default)]
@@ -139,8 +141,14 @@ pub struct MediaProbeInfo {
     #[serde(default)]
     pub fps: Option<f32>,
     pub video_codec: Option<String>,
+    #[serde(default)]
+    pub pix_fmt: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    #[serde(default)]
+    pub rotation_deg: i32,
+    #[serde(default)]
+    pub no_audio_stream: bool,
     pub is_10bit_or_hdr: bool,
     #[serde(default)]
     pub is_hdr_pq_hlg: bool,
@@ -156,19 +164,83 @@ pub struct MediaProbeInfo {
     pub recommend_reason: Option<String>,
 }
 
-/// 传递给实时转码与点播 HLS 切片引擎的源媒体色彩、音轨与字幕元数据
+/// 传递给实时转码与点播 HLS 切片引擎的源媒体色彩、旋转、音轨与字幕元数据
 #[derive(Debug, Clone, Default)]
 pub struct TranscodeMediaMeta {
     pub duration_sec: u64,
     pub file_size_bytes: u64,
     pub fps: Option<f32>,
     pub video_codec: Option<String>,
+    pub pix_fmt: Option<String>,
     pub src_dims: Option<(u32, u32)>,
+    pub rotation_deg: i32,
+    pub no_audio_stream: bool,
     pub is_hdr_pq_hlg: bool,
     pub is_hlg: bool,
     pub is_dv_profile5: bool,
     pub audio_track_channels: Vec<u32>,
     pub subtitle_tracks: Vec<ProbedSubtitleTrack>,
+}
+
+impl MediaProbeInfo {
+    /// 经旋转矩阵校正后的真实显示宽高（rotation 为 90°/270° 时自动交换宽高）
+    pub fn effective_display_dims(&self) -> Option<(u32, u32)> {
+        let (w, h) = self.width.zip(self.height)?;
+        if matches!(self.rotation_deg.rem_euclid(360), 90 | 270) {
+            Some((h, w))
+        } else {
+            Some((w, h))
+        }
+    }
+}
+
+impl TranscodeMediaMeta {
+    /// 经旋转矩阵校正后的真实显示宽高（FFmpeg autorotate 后送入滤镜图的尺寸）
+    pub fn effective_display_dims(&self) -> Option<(u32, u32)> {
+        let (w, h) = self.src_dims?;
+        if matches!(self.rotation_deg.rem_euclid(360), 90 | 270) {
+            Some((h, w))
+        } else {
+            Some((w, h))
+        }
+    }
+
+    /// 预筛源流是否可安全走全 GPU `CudaFull`（`-hwaccel cuda -hwaccel_output_format cuda -> scale_cuda`），
+    /// 杜绝 H.264 10-bit / YUV444P / VC-1 等不支持硬解的流撞墙报 `-40` 崩溃，以及手机旋转矩阵在硬件管线丢失导致画面横躺
+    pub fn can_use_cuda_full(&self) -> bool {
+        if self.src_dims.is_none() || self.rotation_deg.rem_euclid(360) != 0 {
+            return false;
+        }
+        match self.video_codec.as_deref() {
+            Some("h264") => match self.pix_fmt.as_deref() {
+                Some("yuv420p" | "yuvj420p" | "nv12") => true,
+                Some(_) => false,
+                None => !self.is_hdr_pq_hlg && !self.is_dv_profile5,
+            },
+            Some("hevc" | "h265") => match self.pix_fmt.as_deref() {
+                Some("yuv420p" | "yuvj420p" | "nv12" | "yuv420p10le" | "p010le" | "p010") => true,
+                Some(_) => false,
+                None => true,
+            },
+            // 未携带 ffprobe 编码名（如仅手动注入分辨率的门控兜底单测）时放行由门控实测
+            None => true,
+            Some(_) => false,
+        }
+    }
+}
+
+/// 根据源帧率动态选择 H.264 Level、HLS RFC 6381 `CODECS` 标识及超帧率钳制上限：
+/// - `<= 30.5 fps`：High@L4.1 (`avc1.640029`)；
+/// - `30.5..=60.5 fps`：High@L4.2 (`avc1.64002a`)，根治 1080p@50/60fps 在 `h264_nvenc -level 4.1` 下报 `-22 Invalid Level` 崩溃；
+/// - `> 60.5 fps`（如手机 120/240fps 慢动作视频）：High@L4.2 并平滑降帧至 60fps，保护电视硬解上限。
+pub(crate) fn pick_h264_level_and_fps_cap(
+    fps: Option<f32>,
+) -> (&'static str, &'static str, Option<u32>) {
+    match fps {
+        Some(f) if f.is_finite() && f > 60.5 => ("4.2", "avc1.64002a", Some(60)),
+        Some(f) if f.is_finite() && f > 30.5 => ("4.2", "avc1.64002a", None),
+        _ => ("4.1", "avc1.640029", None),
+    }
 }
 
 /// 异步环形排空 FFmpeg `stderr`：在 `spawn()` 后立刻接管，彻底消除 Windows 4KB 匿名管道缓冲满导致的死锁，
@@ -289,16 +361,8 @@ fn detect_ffmpeg_uncached() -> FfmpegCapabilities {
     let Some(ffmpeg_path) = find_binary(ff_name) else {
         return FfmpegCapabilities {
             available: false,
-            ffmpeg_path: None,
             ffprobe_path: find_binary(fp_name).map(|p| p.to_string_lossy().into_owned()),
-            video_encoder: String::new(),
-            is_hardware: false,
-            cuda_full_pipeline: false,
-            hdr_tonemap_filter: false,
-            hevc_encoder: None,
-            hevc_10bit: false,
-            vulkan_libplacebo: false,
-            vulkan_libplacebo_hevc: false,
+            ..FfmpegCapabilities::default()
         };
     };
     let ffprobe_path = find_binary(fp_name).or_else(|| {
@@ -329,6 +393,8 @@ fn detect_ffmpeg_uncached() -> FfmpegCapabilities {
         .is_some_and(|enc| probe_hevc_10bit_works(&ffmpeg_path, enc));
     let cuda_full_pipeline =
         chosen.0 == "h264_nvenc" && probe_cuda_10bit_scale_works(&ffmpeg_path);
+    let cuda_hevc_pipeline = hevc_encoder.as_deref() == Some("hevc_nvenc")
+        && probe_cuda_hevc_scale_works(&ffmpeg_path, hevc_10bit);
     let vulkan_libplacebo = chosen.1 && probe_vulkan_libplacebo_works(&ffmpeg_path, &chosen.0);
     let vulkan_libplacebo_hevc = hevc_encoder
         .as_deref()
@@ -342,6 +408,7 @@ fn detect_ffmpeg_uncached() -> FfmpegCapabilities {
         video_encoder: chosen.0,
         is_hardware: chosen.1,
         cuda_full_pipeline,
+        cuda_hevc_pipeline,
         hdr_tonemap_filter,
         hevc_encoder,
         hevc_10bit,
@@ -444,6 +511,45 @@ fn probe_encoder_works(ffmpeg_path: &Path, encoder: &str) -> bool {
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.status().is_ok_and(|s| s.success())
+}
+
+/// 验证 `hwupload_cuda -> scale_cuda(format=nv12/p010) -> hevc_nvenc` 4K 全 GPU 零拷贝链路可用
+fn probe_cuda_hevc_scale_works(ffmpeg_path: &Path, check_10bit: bool) -> bool {
+    let vf = if check_10bit {
+        "format=p010le,hwupload_cuda,scale_cuda=160:120:format=p010"
+    } else {
+        "format=p010le,hwupload_cuda,scale_cuda=160:120:format=nv12"
+    };
+    let mut cmd = StdCommand::new(ffmpeg_path);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-init_hw_device",
+        "cuda=cu",
+        "-filter_hw_device",
+        "cu",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=320x240:d=0.04",
+        "-frames:v",
+        "1",
+        "-vf",
+        vf,
+        "-c:v",
+        "hevc_nvenc",
+    ]);
+    if check_10bit {
+        cmd.args(["-profile:v", "main10"]);
+    }
+    cmd.args(["-f", "null", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.status().is_ok_and(|s| s.success())
@@ -569,7 +675,10 @@ pub async fn probe_keyframe_ms_before(video_path: &Path, target_sec: u64) -> Opt
     best_ms
 }
 
-/// 按源分辨率等比计算不超过指定盒子的偶数目标宽高（杜绝 4K / 1080p 缩放奇数报错）
+/// 按源分辨率等比计算不超过指定盒子的偶数目标宽高（横竖屏自适应对称包围盒 + 偶数对齐）：
+/// - 横屏/方屏源视频（`sw >= sh`）：使用横屏包围盒 `max(max_w, max_h) × min(max_w, max_h)`；
+/// - 竖屏源视频（`sh > sw`）：自动翻转包围盒为 `min(max_w, max_h) × max(max_w, max_h)`（如 `2160×3840 -> 1080×1920`），
+///   彻底根治竖屏 4K 视频被误塞进横屏 `1920×1080` 压成 `608×1080` 损失 91% 像素的画质崩塌。
 pub fn compute_target_dims(
     src_dims: Option<(u32, u32)>,
     max_w: u32,
@@ -579,8 +688,18 @@ pub fn compute_target_dims(
     if sw < 2 || sh < 2 || max_w < 2 || max_h < 2 {
         return None;
     }
-    let scale = (max_w as f64 / sw as f64)
-        .min(max_h as f64 / sh as f64)
+    let (box_long, box_short) = if max_w >= max_h {
+        (max_w, max_h)
+    } else {
+        (max_h, max_w)
+    };
+    let (eff_max_w, eff_max_h) = if sh > sw {
+        (box_short, box_long)
+    } else {
+        (box_long, box_short)
+    };
+    let scale = (eff_max_w as f64 / sw as f64)
+        .min(eff_max_h as f64 / sh as f64)
         .min(1.0);
     let tw = (((sw as f64 * scale).round() as u32).max(2)) & !1;
     let th = (((sh as f64 * scale).round() as u32).max(2)) & !1;
@@ -668,6 +787,19 @@ fn parse_hms_duration_sec(raw: &str) -> Option<u64> {
     }
 }
 
+fn normalize_rotation_deg(deg: f64) -> i32 {
+    if !deg.is_finite() {
+        return 0;
+    }
+    let rounded = (deg.round() as i32).rem_euclid(360);
+    match rounded {
+        45..=134 => 90,
+        135..=224 => 180,
+        225..=314 => 270,
+        _ => 0,
+    }
+}
+
 pub fn parse_ffprobe_json(json_bytes: &[u8], size_bytes: u64) -> Option<MediaProbeInfo> {
     let root: Value = serde_json::from_slice(json_bytes).ok()?;
     let format = root.get("format");
@@ -685,10 +817,12 @@ pub fn parse_ffprobe_json(json_bytes: &[u8], size_bytes: u64) -> Option<MediaPro
         .to_ascii_lowercase();
 
     let mut video_codec = None;
+    let mut pix_fmt = None;
     let mut video_bitrate_mbps = None;
     let mut fps = None;
     let mut width = None;
     let mut height = None;
+    let mut rotation_deg = 0i32;
     let mut is_10bit_or_hdr = false;
     let mut is_hdr_pq_hlg = false;
     let mut is_hlg = false;
@@ -759,6 +893,14 @@ pub fn parse_ffprobe_json(json_bytes: &[u8], size_bytes: u64) -> Option<MediaPro
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_ascii_lowercase();
+                if !pix.is_empty() {
+                    pix_fmt = Some(pix.clone());
+                }
+                let mut raw_rot: Option<f64> = st
+                    .get("tags")
+                    .and_then(|t| t.get("rotate").or_else(|| t.get("ROTATE")))
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.trim().parse::<f64>().ok());
                 let transfer = st
                     .get("color_transfer")
                     .and_then(Value::as_str)
@@ -779,6 +921,17 @@ pub fn parse_ffprobe_json(json_bytes: &[u8], size_bytes: u64) -> Option<MediaPro
                 let mut dv_compat_id: Option<u64> = None;
                 if let Some(arr) = st.get("side_data_list").and_then(Value::as_array) {
                     for sd in arr {
+                        if let Some(rot_val) = sd.get("rotation") {
+                            if let Some(r) = rot_val
+                                .as_f64()
+                                .or_else(|| rot_val.as_i64().map(|v| v as f64))
+                                .or_else(|| {
+                                    rot_val.as_str().and_then(|s| s.trim().parse::<f64>().ok())
+                                })
+                            {
+                                raw_rot = Some(r);
+                            }
+                        }
                         let stype = sd
                             .get("side_data_type")
                             .and_then(Value::as_str)
@@ -797,6 +950,7 @@ pub fn parse_ffprobe_json(json_bytes: &[u8], size_bytes: u64) -> Option<MediaPro
                         }
                     }
                 }
+                rotation_deg = raw_rot.map_or(0, normalize_rotation_deg);
 
                 // 杜比视界 Profile 5 采用专有 IPT-PQ-C2 色彩空间，常规 zscale 无法映射；
                 // 若旧版 ffprobe 仅报 DOVI side_data 但缺失 dv_profile 且无 HDR10/HLG 兼容基底层信号，保守归入 DV5 防偏色
@@ -930,7 +1084,9 @@ pub fn parse_ffprobe_json(json_bytes: &[u8], size_bytes: u64) -> Option<MediaPro
             }
         });
 
-    let is_4k = width.unwrap_or(0) >= 3000 || height.unwrap_or(0) >= 1800;
+    let (w0, h0) = (width.unwrap_or(0), height.unwrap_or(0));
+    let is_4k = w0.max(h0) >= 3000 || w0.min(h0) >= 1800;
+    let no_audio_stream = video_codec.is_some() && audio_tracks.is_empty();
     let is_high_bitrate =
         bitrate_mbps.unwrap_or(0.0) >= 42.0 || size_bytes >= 15 * 1024 * 1024 * 1024;
     let primary_audio_risky = audio_tracks.first().is_some_and(|a| a.high_risk);
@@ -986,8 +1142,11 @@ pub fn parse_ffprobe_json(json_bytes: &[u8], size_bytes: u64) -> Option<MediaPro
         container_format,
         fps,
         video_codec,
+        pix_fmt,
         width,
         height,
+        rotation_deg,
+        no_audio_stream,
         is_10bit_or_hdr,
         is_hdr_pq_hlg,
         is_hlg,
@@ -1016,18 +1175,15 @@ fn parse_ffprobe_rate(raw: &str) -> Option<f32> {
 }
 
 /// 构造 Vulkan `libplacebo` 全 GPU HDR/DV5 -> BT.709 SDR 缩放与色调映射滤镜表达式
-/// 强制附带 `force_divisible_by=2`，彻底杜绝非标准裁边片源二次收缩出奇数高导致 `VK_ERROR_DEVICE_LOST`
+/// 强制附带 `force_divisible_by=2` 与 `setsar=1`，彻底杜绝非标准裁边或手机旋转片源输出奇数高或畸变 SAR
 pub fn build_vulkan_placebo_vf(target_dims: Option<(u32, u32)>) -> String {
-    if let Some((tw, th)) = target_dims {
-        format!(
-            "hwupload,libplacebo=w={tw}:h={th}:force_original_aspect_ratio=decrease:force_divisible_by=2:tonemapping=hable:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=nv12,hwdownload,format=nv12"
-        )
-    } else {
-        "hwupload,libplacebo=w=1920:h=1080:force_original_aspect_ratio=decrease:force_divisible_by=2:tonemapping=hable:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=nv12,hwdownload,format=nv12".to_string()
-    }
+    let (tw, th) = target_dims.unwrap_or((1920, 1080));
+    format!(
+        "hwupload,libplacebo=w={tw}:h={th}:force_original_aspect_ratio=decrease:force_divisible_by=2:tonemapping=hable:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=nv12,hwdownload,format=nv12,setsar=1"
+    )
 }
 
-/// 构造可选 Hable HDR->SDR 色调映射的视频缩放滤镜表达式（自带输入色彩兜底防止非标 10-bit 影片漏标元数据报错）
+/// 构造可选 Hable HDR->SDR 色调映射的视频缩放滤镜表达式（自带输入色彩兜底与 `setsar=1` 方形像素校准）
 pub(crate) fn build_software_or_hybrid_vf_ext(
     target_dims: Option<(u32, u32)>,
     skip_scale: bool,
@@ -1038,9 +1194,9 @@ pub(crate) fn build_software_or_hybrid_vf_ext(
     let base_scale = if skip_scale {
         String::new()
     } else if let Some((tw, th)) = target_dims {
-        format!("scale={tw}:{th}:flags=fast_bilinear")
+        format!("scale={tw}:{th}:flags=fast_bilinear,setsar=1")
     } else {
-        "scale='min(1920,iw)':-2:flags=fast_bilinear".to_string()
+        "scale='min(1920,iw)':-2:flags=fast_bilinear,setsar=1".to_string()
     };
     let tail = if apply_hdr_tonemap {
         let in_trc = if is_hlg { "arib-std-b67" } else { "smpte2084" };
@@ -1100,6 +1256,38 @@ pub fn build_ffmpeg_args_with_options(
     is_hlg: bool,
     src_audio_channels: u32,
 ) -> Vec<String> {
+    build_ffmpeg_args_full(
+        video_path,
+        mode,
+        backend,
+        start_sec,
+        audio_index,
+        encoder,
+        target_dims,
+        apply_hdr_tonemap,
+        is_hlg,
+        src_audio_channels,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_ffmpeg_args_full(
+    video_path: &Path,
+    mode: MediaTranscodeMode,
+    backend: TranscodeBackend,
+    start_sec: u64,
+    audio_index: usize,
+    encoder: &str,
+    target_dims: Option<(u32, u32)>,
+    apply_hdr_tonemap: bool,
+    is_hlg: bool,
+    src_audio_channels: u32,
+    fps: Option<f32>,
+    no_audio_stream: bool,
+) -> Vec<String> {
+    let (h264_level, _, fps_cap) = pick_h264_level_and_fps_cap(fps);
     let mut args = vec![
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
@@ -1155,13 +1343,20 @@ pub fn build_ffmpeg_args_with_options(
         video_path.to_string_lossy().into_owned(),
         "-map".to_string(),
         "0:V:0".to_string(),
-        "-map".to_string(),
-        format!("0:a:{audio_index}?"),
-        "-sn".to_string(),
-        "-dn".to_string(),
     ]);
+    if no_audio_stream {
+        args.push("-an".to_string());
+    } else {
+        args.extend(["-map".to_string(), format!("0:a:{audio_index}?")]);
+    }
+    args.extend(["-sn".to_string(), "-dn".to_string()]);
     if mode == MediaTranscodeMode::AudioCompat && start_sec > 0 {
         args.extend(["-copyts".to_string(), "-start_at_zero".to_string()]);
+    }
+    if mode != MediaTranscodeMode::AudioCompat {
+        if let Some(max_fps) = fps_cap {
+            args.extend(["-r".to_string(), max_fps.to_string()]);
+        }
     }
     args.extend([
         "-avoid_negative_ts".to_string(),
@@ -1206,7 +1401,7 @@ pub fn build_ffmpeg_args_with_options(
                             "-profile:v".to_string(),
                             "high".to_string(),
                             "-level".to_string(),
-                            "4.1".to_string(),
+                            h264_level.to_string(),
                             "-b:v".to_string(),
                             "10M".to_string(),
                             "-maxrate".to_string(),
@@ -1240,7 +1435,7 @@ pub fn build_ffmpeg_args_with_options(
                             "-profile:v".to_string(),
                             "high".to_string(),
                             "-level".to_string(),
-                            "4.1".to_string(),
+                            h264_level.to_string(),
                             "-crf".to_string(),
                             "21".to_string(),
                             "-maxrate".to_string(),
@@ -1268,7 +1463,7 @@ pub fn build_ffmpeg_args_with_options(
                     "-profile:v".to_string(),
                     "high".to_string(),
                     "-level".to_string(),
-                    "4.1".to_string(),
+                    h264_level.to_string(),
                     "-b:v".to_string(),
                     "8M".to_string(),
                     "-maxrate".to_string(),
@@ -1318,7 +1513,7 @@ pub fn build_ffmpeg_args_with_options(
                             "-profile:v".to_string(),
                             "high".to_string(),
                             "-level".to_string(),
-                            "4.1".to_string(),
+                            h264_level.to_string(),
                             "-b:v".to_string(),
                             "8M".to_string(),
                             "-maxrate".to_string(),
@@ -1354,7 +1549,7 @@ pub fn build_ffmpeg_args_with_options(
                             "-profile:v".to_string(),
                             "high".to_string(),
                             "-level".to_string(),
-                            "4.1".to_string(),
+                            h264_level.to_string(),
                             "-crf".to_string(),
                             "22".to_string(),
                             "-maxrate".to_string(),
@@ -1397,7 +1592,7 @@ pub fn build_ffmpeg_args_with_options(
                     "-profile:v".to_string(),
                     "high".to_string(),
                     "-level".to_string(),
-                    "4.1".to_string(),
+                    h264_level.to_string(),
                     "-crf".to_string(),
                     "22".to_string(),
                     "-maxrate".to_string(),
@@ -1411,31 +1606,35 @@ pub fn build_ffmpeg_args_with_options(
         },
     }
 
-    // 5.1/7.1 蓝光影院音轨自动启用 ITU 中置人声增强归一化下混（FC +3dB 防人声被环境爆炸声淹没）+ 320k 广播级高码率 AAC
-    // AudioCompat (-c:v copy) 严禁附加 `:first_pts=0`，避免视频回退关键帧后音频强行归零造成数秒音画不同步
-    let resample_tail = if mode == MediaTranscodeMode::AudioCompat {
-        "aresample=async=1"
-    } else {
-        "aresample=async=1:first_pts=0"
-    };
-    let af_expr = if src_audio_channels >= 6 {
-        format!(
-            "pan=stereo|FL<0.5*FL+0.707*FC+0.35*BL+0.35*SL+0.25*LFE|FR<0.5*FR+0.707*FC+0.35*BR+0.35*SR+0.25*LFE,{resample_tail}"
-        )
-    } else {
-        resample_tail.to_string()
-    };
+    if !no_audio_stream {
+        // 5.1/7.1 蓝光影院音轨自动启用 ITU 中置人声增强归一化下混（FC +3dB 防人声被环境爆炸声淹没）+ 320k 广播级高码率 AAC
+        // AudioCompat (-c:v copy) 严禁附加 `:first_pts=0`，避免视频回退关键帧后音频强行归零造成数秒音画不同步
+        let resample_tail = if mode == MediaTranscodeMode::AudioCompat {
+            "aresample=async=1"
+        } else {
+            "aresample=async=1:first_pts=0"
+        };
+        let af_expr = if src_audio_channels >= 6 {
+            format!(
+                "pan=stereo|FL<0.5*FL+0.707*FC+0.35*BL+0.35*SL+0.25*LFE|FR<0.5*FR+0.707*FC+0.35*BR+0.35*SR+0.25*LFE,{resample_tail}"
+            )
+        } else {
+            resample_tail.to_string()
+        };
+        args.extend([
+            "-af".to_string(),
+            af_expr,
+            "-c:a".to_string(),
+            "aac".to_string(),
+            "-ac".to_string(),
+            "2".to_string(),
+            "-ar".to_string(),
+            "48000".to_string(),
+            "-b:a".to_string(),
+            "320k".to_string(),
+        ]);
+    }
     args.extend([
-        "-af".to_string(),
-        af_expr,
-        "-c:a".to_string(),
-        "aac".to_string(),
-        "-ac".to_string(),
-        "2".to_string(),
-        "-ar".to_string(),
-        "48000".to_string(),
-        "-b:a".to_string(),
-        "320k".to_string(),
         "-f".to_string(),
         "mpegts".to_string(),
         "-muxdelay".to_string(),
@@ -1471,14 +1670,15 @@ pub async fn start_gated_transcode_stream(
     } else {
         0
     };
-    let target_dims = compute_target_1080p_dims(meta.src_dims);
+    let disp_dims = meta.effective_display_dims();
+    let target_dims = compute_target_1080p_dims(disp_dims);
     let src_audio_channels = meta
         .audio_track_channels
         .get(safe_audio_index)
         .copied()
         .unwrap_or(2);
     let want_hdr_map = meta.is_hdr_pq_hlg || meta.is_dv_profile5;
-    let is_4k_src = meta.src_dims.is_some_and(|(w, h)| w >= 3000 || h >= 1800);
+    let is_4k_src = disp_dims.is_some_and(|(w, h)| w.max(h) >= 3000 || w.min(h) >= 1800);
 
     let mut candidates: Vec<(MediaTranscodeMode, TranscodeBackend, bool, String)> = Vec::new();
     if mode == MediaTranscodeMode::AudioCompat {
@@ -1513,7 +1713,7 @@ pub async fn start_gated_transcode_stream(
                 format!("1080p Vulkan GPU HDR 映射硬编 ({})", caps.video_encoder),
             ));
         }
-        if caps.cuda_full_pipeline && target_dims.is_some() {
+        if caps.cuda_full_pipeline && meta.can_use_cuda_full() && target_dims.is_some() {
             candidates.push((
                 mode,
                 TranscodeBackend::CudaFull,
@@ -1549,7 +1749,7 @@ pub async fn start_gated_transcode_stream(
     let mut last_err = String::from("未产出有效 MPEG-TS 流");
 
     for (cand_mode, backend, apply_tonemap, label) in candidates {
-        let args = build_ffmpeg_args_with_options(
+        let args = build_ffmpeg_args_full(
             video_path,
             cand_mode,
             backend,
@@ -1560,6 +1760,8 @@ pub async fn start_gated_transcode_stream(
             apply_tonemap,
             meta.is_hlg,
             src_audio_channels,
+            meta.fps,
+            meta.no_audio_stream,
         );
 
         let mut cmd = TokioCommand::new(&ffmpeg_path);
@@ -1877,5 +2079,110 @@ mod tests {
         assert_eq!(text.len(), 2048);
         assert!(text.ends_with("ERR_TAIL"));
         assert!(text.starts_with('A'));
+    }
+
+    #[test]
+    fn portrait_scaling_rotation_cuda_precheck_and_60fps_level_42() {
+        // 1. 竖屏 4K (2160×3840) 缩放到 1080p 时必须对称保留 1080×1920，绝不能压扁成 608×1080
+        assert_eq!(
+            compute_target_1080p_dims(Some((2160, 3840))),
+            Some((1080, 1920))
+        );
+        assert_eq!(
+            compute_target_dims(Some((2160, 3840)), 3840, 2160),
+            Some((2160, 3840))
+        );
+
+        // 2. 解析含 side_data rotation=-90 与无音轨的竖屏 4K JSON
+        let rotated_silent_json = br#"{
+          "format": { "duration": "18.0", "bit_rate": "16600000" },
+          "streams": [
+            {
+              "codec_type": "video",
+              "codec_name": "h264",
+              "width": 3840,
+              "height": 2160,
+              "pix_fmt": "yuv420p",
+              "avg_frame_rate": "60/1",
+              "side_data_list": [{ "side_data_type": "Display Matrix", "rotation": -90 }]
+            }
+          ]
+        }"#;
+        let info = parse_ffprobe_json(rotated_silent_json, 35_300_000).unwrap();
+        assert_eq!(info.rotation_deg, 270);
+        assert!(info.no_audio_stream);
+        assert_eq!(info.effective_display_dims(), Some((2160, 3840)));
+
+        // 3. CudaFull 预筛：旋转流、H.264 10-bit、YUV444P 均自动绕开 scale_cuda；HEVC 10-bit 正常放行
+        let meta_rot = TranscodeMediaMeta {
+            video_codec: Some("h264".into()),
+            pix_fmt: Some("yuv420p".into()),
+            src_dims: Some((3840, 2160)),
+            rotation_deg: 270,
+            ..TranscodeMediaMeta::default()
+        };
+        assert!(!meta_rot.can_use_cuda_full());
+        assert_eq!(meta_rot.effective_display_dims(), Some((2160, 3840)));
+
+        let meta_hi10 = TranscodeMediaMeta {
+            video_codec: Some("h264".into()),
+            pix_fmt: Some("yuv420p10le".into()),
+            src_dims: Some((1920, 1080)),
+            ..TranscodeMediaMeta::default()
+        };
+        assert!(!meta_hi10.can_use_cuda_full());
+
+        let meta_444 = TranscodeMediaMeta {
+            video_codec: Some("h264".into()),
+            pix_fmt: Some("yuv444p".into()),
+            src_dims: Some((1920, 1080)),
+            ..TranscodeMediaMeta::default()
+        };
+        assert!(!meta_444.can_use_cuda_full());
+
+        let meta_hevc10 = TranscodeMediaMeta {
+            video_codec: Some("hevc".into()),
+            pix_fmt: Some("yuv420p10le".into()),
+            src_dims: Some((3840, 2160)),
+            ..TranscodeMediaMeta::default()
+        };
+        assert!(meta_hevc10.can_use_cuda_full());
+
+        // 4. 1080p@60fps 自动升 Level 4.2（根治 h264_nvenc -22 Invalid Level），120fps 降帧 60，无音轨带 -an
+        let args_60 = build_ffmpeg_args_full(
+            Path::new("60fps_silent.mp4"),
+            MediaTranscodeMode::Compat1080p,
+            TranscodeBackend::CudaFull,
+            0,
+            0,
+            "h264_nvenc",
+            Some((1080, 1920)),
+            false,
+            false,
+            0,
+            Some(60.0),
+            true,
+        );
+        let lvl_pos = args_60.iter().position(|a| a == "-level").unwrap();
+        assert_eq!(args_60[lvl_pos + 1], "4.2");
+        assert!(args_60.contains(&"-an".to_string()));
+        assert!(!args_60.contains(&"-c:a".to_string()));
+
+        let args_120 = build_ffmpeg_args_full(
+            Path::new("120fps.mp4"),
+            MediaTranscodeMode::Compat1080p,
+            TranscodeBackend::HybridHw,
+            0,
+            0,
+            "h264_nvenc",
+            Some((1920, 1080)),
+            false,
+            false,
+            2,
+            Some(120.0),
+            false,
+        );
+        let r_pos = args_120.iter().position(|a| a == "-r").unwrap();
+        assert_eq!(args_120[r_pos + 1], "60");
     }
 }

@@ -247,7 +247,7 @@ impl MediaHttpServer {
         }
     }
 
-    /// 在 ffprobe 完成后记录视频源分辨率、文件大小、HDR PQ/HLG/DV5 属性、帧率、音轨声道数与内嵌字幕轨元数据
+    /// 在 ffprobe 完成后记录视频源分辨率、旋转矩阵、像素格式、文件大小、HDR PQ/HLG/DV5 属性、帧率、音轨声道数与内嵌字幕轨元数据
     pub async fn set_video_probe_meta(&self, video_token: &str, probe: &MediaProbeInfo) {
         if let Some(entry) = self.state.files.write().await.get_mut(video_token) {
             entry.transcode_meta = TranscodeMediaMeta {
@@ -255,7 +255,10 @@ impl MediaHttpServer {
                 file_size_bytes: entry.size_bytes,
                 fps: probe.fps,
                 video_codec: probe.video_codec.clone(),
+                pix_fmt: probe.pix_fmt.clone(),
                 src_dims: probe.width.zip(probe.height),
+                rotation_deg: probe.rotation_deg,
+                no_audio_stream: probe.no_audio_stream,
                 is_hdr_pq_hlg: probe.is_hdr_pq_hlg,
                 is_hlg: probe.is_hlg,
                 is_dv_profile5: probe.is_dv_profile5,
@@ -1013,6 +1016,8 @@ async fn serve_hls_master(
             .body(Body::empty())
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
+    // 电视拉取 master.m3u8 时立即幂等触发后台首片预热（与解析清单和拉取 stream.m3u8 并行）
+    sess.spawn_warmup();
     builder
         .body(Body::from(body))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
@@ -1037,6 +1042,8 @@ async fn serve_hls_stream(
             .body(Body::empty())
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
+    // 电视拉取 master.m3u8 时立即幂等触发后台首片预热（与解析清单和拉取 stream.m3u8 并行）
+    sess.spawn_warmup();
     builder
         .body(Body::from(body))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())

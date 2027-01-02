@@ -12,8 +12,8 @@ android {
         // 向下兼容 Android 5.0+ (API 21)，覆盖国内大量在役 Android 5.x/6.x 老款智能电视与盒子
         minSdk = 21
         targetSdk = 34
-        versionCode = 9
-        versionName = "0.1.8"
+        versionCode = 10
+        versionName = "0.1.9"
 
         // 严格锁定双 ARM ABI，严禁打入 x86/x86_64 导致 APK 膨胀突破 14MB 红线
         ndk {

@@ -51,6 +51,8 @@ pub fn xml_escape(input: &str) -> String {
 }
 
 /// 生成符合 DLNA 标准且兼容国产/三星/LG 电视的 DIDL-Lite 元数据 XML
+/// - 定长文件（`size_bytes > 0`）：声明 `DLNA.ORG_OP=01;DLNA.ORG_CI=0` 与真实字节长度，启用 HTTP Range 秒拖动；
+/// - 实时转码流（`size_bytes == 0`）：声明 `DLNA.ORG_OP=00;DLNA.ORG_CI=1` 且省略 `size` 属性，防止电视并发 Range 探测互杀 FFmpeg 进程。
 pub fn build_didl_lite(
     title: &str,
     media_url: &str,
@@ -68,6 +70,17 @@ pub fn build_didl_lite(
         ),
         None => String::new(),
     };
+    let (dlna_flags, size_attr) = if size_bytes > 0 {
+        (
+            "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000",
+            format!(" size=\"{size_bytes}\""),
+        )
+    } else {
+        (
+            "DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01700000000000000000000000000000",
+            String::new(),
+        )
+    };
 
     format!(
         "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" \
@@ -77,8 +90,36 @@ pub fn build_didl_lite(
          <item id=\"0\" parentID=\"-1\" restricted=\"1\">\
          <dc:title>{esc_title}</dc:title>\
          <upnp:class>object.item.videoItem.movie</upnp:class>\
-         <res protocolInfo=\"http-get:*:{mime}:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\" size=\"{size_bytes}\">{esc_url}</res>\
+         <res protocolInfo=\"http-get:*:{mime}:{dlna_flags}\"{size_attr}>{esc_url}</res>\
          {sub_tag}\
          </item></DIDL-Lite>"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn didl_distinguishes_seekable_file_from_live_transcode_stream() {
+        let seekable = build_didl_lite(
+            "4K Movie",
+            "http://192.168.1.10:19850/media/tok/video.mp4",
+            "video/mp4",
+            36_982_412,
+            None,
+        );
+        assert!(seekable.contains("DLNA.ORG_OP=01;DLNA.ORG_CI=0"));
+        assert!(seekable.contains("size=\"36982412\""));
+
+        let live_ts = build_didl_lite(
+            "Transcode Stream",
+            "http://192.168.1.10:19850/transcode/tok/stream.ts",
+            "video/mp2t",
+            0,
+            None,
+        );
+        assert!(live_ts.contains("DLNA.ORG_OP=00;DLNA.ORG_CI=1"));
+        assert!(!live_ts.contains("size="));
+    }
 }

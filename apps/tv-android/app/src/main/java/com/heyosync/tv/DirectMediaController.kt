@@ -15,6 +15,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -49,6 +50,7 @@ class DirectMediaController(
 
     @Volatile private var playbackStateLabel: String = "IDLE"
     @Volatile private var lastErrorMessage: String? = null
+    @Volatile private var lastErrorCategory: String? = null
     @Volatile private var audioFallbackAttempted: Boolean = false
     @Volatile private var currentMediaSeq: Long = 0L
     @Volatile private var initialStartMs: Long = 0L
@@ -57,8 +59,8 @@ class DirectMediaController(
 
     private val appVer: String by lazy {
         runCatching {
-            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0.1.8"
-        }.getOrDefault("0.1.8")
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0.1.9"
+        }.getOrDefault("0.1.9")
     }
 
     private val totalRamMb: Int by lazy {
@@ -94,6 +96,7 @@ class DirectMediaController(
         currentMediaSeq = mediaSeq
         initialStartMs = startMs.coerceAtLeast(0L)
         lastErrorMessage = null
+        lastErrorCategory = null
         audioFallbackAttempted = false
         pendingSubTrackIndex = null
         isHlsStream = url.contains("/hls/") || url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
@@ -128,9 +131,10 @@ class DirectMediaController(
                 .build()
         }
 
+        // 局域网 TCP 建连 5 秒快速失败（被电脑防火墙丢包时无需干等 18 秒），读取保留 22 秒容忍冷启动转码切片
         val httpFactory = DefaultHttpDataSource.Factory()
-            .setConnectTimeoutMs(18_000)
-            .setReadTimeoutMs(30_000)
+            .setConnectTimeoutMs(5_000)
+            .setReadTimeoutMs(22_000)
             .setAllowCrossProtocolRedirects(true)
             .setKeepPostFor302Redirects(false)
             .setUserAgent("HeyoSyncTV/$appVer")
@@ -150,6 +154,7 @@ class DirectMediaController(
                     }
                     Player.STATE_READY -> {
                         lastErrorMessage = null
+                        lastErrorCategory = null
                         playbackStateLabel = if (exo.isPlaying) "PLAYING" else "PAUSED"
                         onStatusChange(playbackStateLabel, pct, null)
                     }
@@ -213,7 +218,8 @@ class DirectMediaController(
                     }
                 }
 
-                val friendly = translatePlayerError(error)
+                val (category, friendly) = classifyAndTranslatePlayerError(error)
+                lastErrorCategory = category
                 lastErrorMessage = friendly
                 playbackStateLabel = "ERROR"
                 onStatusChange("ERROR", 0, friendly)
@@ -299,28 +305,83 @@ class DirectMediaController(
         return null
     }
 
-    private fun translatePlayerError(error: PlaybackException): String {
+    private fun findHttpStatusCause(err: Throwable?): HttpDataSource.InvalidResponseCodeException? {
+        var cur = err
+        var depth = 0
+        while (cur != null && depth < 8) {
+            if (cur is HttpDataSource.InvalidResponseCodeException) return cur
+            cur = cur.cause
+            depth++
+        }
+        return null
+    }
+
+    private fun isTcpConnectFailure(error: PlaybackException): Boolean {
+        if (error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED) {
+            return true
+        }
+        if (error.errorCode != PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT) {
+            return false
+        }
+        var cur: Throwable? = error
+        var depth = 0
+        while (cur != null && depth < 8) {
+            if (cur is java.net.ConnectException || cur is java.net.NoRouteToHostException) {
+                return true
+            }
+            val msg = cur.message?.lowercase().orEmpty()
+            if (msg.contains("connect timed out") ||
+                msg.contains("failed to connect") ||
+                msg.contains("connection refused") ||
+                msg.contains("ehostunreach") ||
+                msg.contains("enetunreach")
+            ) {
+                return true
+            }
+            cur = cur.cause
+            depth++
+        }
+        return false
+    }
+
+    /**
+     * 将 Media3 PlaybackException 精细归类为结构化 `player_error_code`（供电脑端 Auto 模式无感自愈状态机决策）
+     * 与上下文感知的用户友好提示（彻底根治将电脑防火墙拦截误报为 60GB 原盘带宽不足）
+     */
+    private fun classifyAndTranslatePlayerError(error: PlaybackException): Pair<String, String> {
         val raw = (error.message ?: "") + " " + (error.cause?.message ?: "")
         val lower = raw.lowercase()
+        val httpStatusErr = findHttpStatusCause(error)
         return when {
+            httpStatusErr != null ->
+                "transcode_failed" to TvI18n.playerErrorHttpStatus(
+                    httpStatusErr.responseCode,
+                    isTranscodeStream
+                )
             lower.contains("oom") || lower.contains("outofmemory") ->
-                TvI18n.playerErrorOom()
+                "video_or_container_unsupported" to TvI18n.playerErrorOom(isTranscodeStream)
             isAudioDecoderError(error) ->
-                TvI18n.playerErrorAudioUnsupported()
+                "audio_unsupported" to TvI18n.playerErrorAudioUnsupported()
             error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
                 error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
                 error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
                 error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ->
-                TvI18n.playerErrorVideoUnsupported()
+                "video_or_container_unsupported" to TvI18n.playerErrorVideoUnsupported(
+                    isTranscodeStream
+                )
+            error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+                error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+                error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED ||
+                error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ->
+                "video_or_container_unsupported" to TvI18n.playerErrorContainer(isTranscodeStream)
+            isTcpConnectFailure(error) ->
+                "network_blocked" to TvI18n.playerErrorConnectBlocked()
             error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
                 error.errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
-                error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ->
-                TvI18n.playerErrorNetwork()
-            error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
-                error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ->
-                TvI18n.playerErrorContainer()
+                error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ->
+                "other" to TvI18n.playerErrorStreamInterrupted(isTranscodeStream)
             else ->
-                TvI18n.playerErrorGeneric(error.errorCodeName)
+                "other" to TvI18n.playerErrorGeneric(error.errorCodeName, isTranscodeStream)
         }
     }
 
@@ -424,6 +485,9 @@ class DirectMediaController(
             if (lastErrorMessage != null) {
                 put("player_error", lastErrorMessage)
             }
+            if (lastErrorCategory != null) {
+                put("player_error_code", lastErrorCategory)
+            }
             put("audio_tracks", audioArr)
             put("sub_tracks", subArr)
         }
@@ -455,6 +519,7 @@ class DirectMediaController(
         pendingSubTrackIndex = null
         playbackStateLabel = "IDLE"
         lastErrorMessage = null
+        lastErrorCategory = null
         telemetrySnapshot = emptyTelemetryJson()
     }
 

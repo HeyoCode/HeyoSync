@@ -156,39 +156,63 @@ object TvI18n {
 
     fun externalSubtitleLabel(): String = if (isEnglish) "External Subtitle" else "外挂字幕"
 
-    fun playerErrorOom(): String = if (isEnglish) {
-        "Insufficient TV memory to buffer this large remux. Switch to Compatible Transcode on PC."
+    fun playerErrorOom(inTranscode: Boolean = false): String = if (isEnglish) {
+        if (inTranscode) "Insufficient TV memory during stream playback. Try restarting the TV app."
+        else "Insufficient TV memory to buffer this large file. Switching to GPU compatible mode is recommended."
     } else {
-        "电视内存不足，无法直接缓冲该超大原盘，请在电脑端切换「兼容转码」"
+        if (inTranscode) "电视可用内存不足导致播放中断，建议退出重开电视端后重试"
+        else "电视内存不足，无法直接缓冲该大体积原盘，建议切换「1080p 兼容」模式"
     }
 
-    fun playerErrorVideoUnsupported(): String = if (isEnglish) {
-        "TV hardware does not support this video format (e.g. 4K 10-bit / Dolby Vision). Switch to Compatible Transcode on PC."
+    fun playerErrorVideoUnsupported(inTranscode: Boolean = false): String = if (isEnglish) {
+        if (inTranscode) "TV hardware decoder rejected this stream profile. Try switching to 1080p mode on PC."
+        else "TV hardware does not support this video format. Switch to GPU compatible mode on PC."
     } else {
-        "电视硬件不支持该影片的高规格编码（如 4K 10-bit / 杜比视界 / 高码率），请在电脑端切换「兼容转码」"
+        if (inTranscode) "电视解码器不支持当前转码流规格，请在电脑端切换「1080p 兼容」重试"
+        else "电视硬件不支持该影片编码规格，可在电脑端切换「兼容转码」播放"
     }
 
     fun playerErrorAudioUnsupported(): String = if (isEnglish) {
-        "TV does not support this audio track (e.g. TrueHD / DTS-HD). Switch to Audio Compat or Compatible Transcode on PC."
+        "TV does not support this audio track (e.g. TrueHD / DTS-HD). Switch to Audio Compat on PC."
     } else {
-        "电视不支持该影片音轨（如 TrueHD / DTS-HD），请在电脑端切换「仅转音频」或「兼容转码」"
+        "电视不支持该音轨格式（如 TrueHD / DTS-HD），可在电脑端切换「仅转音频」"
     }
 
-    fun playerErrorNetwork(): String = if (isEnglish) {
-        "LAN stream timed out or bandwidth insufficient. Switch to Compatible Transcode on PC."
+    fun playerErrorConnectBlocked(): String = if (isEnglish) {
+        "Cannot connect to PC media port — check Windows Firewall inbound rule on PC or router AP isolation."
     } else {
-        "局域网拉流超时或带宽不足（60GB 高码率原盘易超出百兆网口上限），请在电脑端切换「兼容转码」"
+        "无法连入电脑媒体服务端口，请检查电脑 Windows 防火墙放行状态或路由器 AP 隔离"
     }
 
-    fun playerErrorContainer(): String = if (isEnglish) {
-        "TV player cannot parse this container format. Switch to Compatible Transcode on PC."
+    fun playerErrorHttpStatus(code: Int, inTranscode: Boolean): String = if (isEnglish) {
+        if (inTranscode) "PC transcode service returned HTTP $code. Check FFmpeg/GPU status or try Direct Play."
+        else "PC media server returned HTTP $code. Verify the local video file is still accessible."
     } else {
-        "电视播放器无法解析该封装格式，请在电脑端切换「兼容转码」"
+        if (inTranscode) "电脑端转码服务返回异常 (HTTP $code)，请在电脑端排查显卡/FFmpeg 状态或试播「原画」"
+        else "电脑端媒体服务返回异常 (HTTP $code)，请确认本地视频文件未被移动或占用"
     }
 
-    fun playerErrorGeneric(codeName: String): String = if (isEnglish) {
-        "TV playback failed ($codeName). Try switching to Compatible Transcode on PC."
+    fun playerErrorStreamInterrupted(inTranscode: Boolean): String = if (isEnglish) {
+        if (inTranscode) "LAN stream read timed out or PC transcode stalled."
+        else "LAN stream read timed out or network jitter occurred. Try GPU compatible mode if bitrate is too high."
     } else {
-        "电视端播放失败（$codeName），建议在电脑端切换「兼容转码」重试"
+        if (inTranscode) "局域网读取超时或电脑转码分片中断，请检查网络连接与电脑负载"
+        else "局域网读取超时或无线抖动；若片源码率过高可切换「兼容转码」"
+    }
+
+    fun playerErrorContainer(inTranscode: Boolean = false): String = if (isEnglish) {
+        if (inTranscode) "TV player failed to parse stream segment."
+        else "TV player cannot parse this container format. Switch to GPU compatible mode on PC."
+    } else {
+        if (inTranscode) "电视播放器解析转码分片异常，建议切换其他播放模式重试"
+        else "电视播放器无法解析该封装格式，可在电脑端切换「兼容转码」"
+    }
+
+    fun playerErrorGeneric(codeName: String, inTranscode: Boolean = false): String = if (isEnglish) {
+        if (inTranscode) "TV playback failed ($codeName). Check Diagnostics on PC."
+        else "TV playback failed ($codeName). Try GPU compatible mode on PC."
+    } else {
+        if (inTranscode) "电视端播放中断（$codeName），可在电脑端打开「体检排查」查看原因"
+        else "电视端播放失败（$codeName），可在电脑端尝试切换「兼容转码」"
     }
 }

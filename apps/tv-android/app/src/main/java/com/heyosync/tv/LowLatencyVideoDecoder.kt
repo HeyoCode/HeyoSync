@@ -774,9 +774,67 @@ class LowLatencyVideoDecoder(
             }.getOrDefault(2048)
         }
 
-        /** 探测电视是否具备真正的硬件 HEVC Main10 (10-bit) 解码能力 */
-        fun queryHardwareHevcMain10(context: Context): Boolean {
-            if (shouldCapTo1080pForLegacyRam(context)) return false
+        /** 仅针对 < 900 MB 超低内存古董盒子的点播保底阈值（正常 1.5GB/2GB 4K 电视在 Media3 点播下绝不误阉割 4K 硬解能力） */
+        private fun isExtremeTinyRamBox(context: Context): Boolean {
+            return queryTotalRamMb(context) in 1..899
+        }
+
+        /** 探测 Media3 本地影片点播（DirectPlay / VodHls）的真实硬件 H.264 分辨率上限（不受实时投屏 isLowRamDevice 保守限流影响） */
+        fun queryVodAvcLimits(context: Context): IntArray {
+            val cap1080 = isExtremeTinyRamBox(context)
+            var maxW = 1920
+            var maxH = 1080
+            runCatching {
+                val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+                for (info in list.codecInfos) {
+                    if (info.isEncoder || isSoftwareDecoderName(info.name)) continue
+                    for (t in info.supportedTypes) {
+                        if (t.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true)) {
+                            val vc = info.getCapabilitiesForType(t)?.videoCapabilities ?: continue
+                            val w = vc.supportedWidths.upper
+                            val h = vc.supportedHeights.upper
+                            if (w > maxW) maxW = w
+                            if (h > maxH) maxH = h
+                        }
+                    }
+                }
+            }
+            val safeW = maxW.coerceIn(1280, if (cap1080) 1920 else 3840)
+            val safeH = maxH.coerceIn(720, if (cap1080) 1080 else 2160)
+            return intArrayOf(safeW, safeH)
+        }
+
+        /** 探测 Media3 本地影片点播的真实硬件 HEVC 分辨率上限（恢复小米电视 4 等 2GB 4K 电视原生 4K 解码上报） */
+        fun queryVodHevcLimits(context: Context): IntArray? {
+            val cap1080 = isExtremeTinyRamBox(context)
+            var foundHwHevc = false
+            var maxW = 1920
+            var maxH = 1080
+            runCatching {
+                val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+                for (info in list.codecInfos) {
+                    if (info.isEncoder || isSoftwareDecoderName(info.name)) continue
+                    for (t in info.supportedTypes) {
+                        if (t.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)) {
+                            val vc = info.getCapabilitiesForType(t)?.videoCapabilities ?: continue
+                            foundHwHevc = true
+                            val w = vc.supportedWidths.upper
+                            val h = vc.supportedHeights.upper
+                            if (w > maxW) maxW = w
+                            if (h > maxH) maxH = h
+                        }
+                    }
+                }
+            }
+            if (!foundHwHevc) return null
+            val safeW = maxW.coerceIn(1920, if (cap1080) 1920 else 3840)
+            val safeH = maxH.coerceIn(1080, if (cap1080) 1080 else 2160)
+            return intArrayOf(safeW, safeH)
+        }
+
+        /** 探测 Media3 点播是否具备真正的硬件 HEVC Main10 (10-bit) 解码能力 */
+        fun queryVodHevcMain10(context: Context): Boolean {
+            if (isExtremeTinyRamBox(context)) return false
             return runCatching {
                 val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
                 for (info in list.codecInfos) {
@@ -799,11 +857,17 @@ class LowLatencyVideoDecoder(
             }.getOrDefault(false)
         }
 
+        /** 探测实时低延迟投屏是否具备硬件 HEVC Main10 (10-bit) 解码能力 */
+        fun queryHardwareHevcMain10(context: Context): Boolean {
+            if (shouldCapTo1080pForLegacyRam(context)) return false
+            return queryVodHevcMain10(context)
+        }
+
         /** 探测电视屏幕 + 硬件解码器是否真正支持 HDR10 输出（合法允许 EDID 未报亮度的 -1f/0f，仅拦截明确 <250 nits 假 HDR） */
         @Suppress("DEPRECATION")
         fun queryDisplayHdr10(context: Context): Boolean {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
-            if (!queryHardwareHevcMain10(context)) return false
+            if (!queryVodHevcMain10(context)) return false
             return runCatching {
                 val display: Display? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     runCatching { context.display }.getOrNull()

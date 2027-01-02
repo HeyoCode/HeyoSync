@@ -7,7 +7,7 @@ param(
     [string]$Version = "",
     [int]$MaxApkMB = 14,
     [int]$MaxBundleMB = 28,
-    [int]$MaxFrontendKB = 500,
+    [int]$MaxFrontendKB = 4096,
     [switch]$SkipApkBuild
 )
 

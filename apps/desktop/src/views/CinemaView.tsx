@@ -23,6 +23,10 @@ interface CinemaViewProps {
   onCustomSubChange: (path: string | null) => void;
   dragHover: boolean;
   pushing: boolean;
+  firewallAllowed: boolean;
+  fixingFirewall: boolean;
+  onFixFirewall: () => Promise<boolean>;
+  onOpenDiagnostics: () => void;
   onBack: () => void;
   onPushFile: (
     videoPath: string,
@@ -64,6 +68,10 @@ export function CinemaView({
   onCustomSubChange,
   dragHover,
   pushing,
+  firewallAllowed,
+  fixingFirewall,
+  onFixFirewall,
+  onOpenDiagnostics,
   onBack,
   onPushFile,
   onStopMedia,
@@ -82,8 +90,21 @@ export function CinemaView({
   const [subIdx, setSubIdx] = useState<number>(-1);
   const [speedIdx, setSpeedIdx] = useState<number>(0);
   const [resumeDismissed, setResumeDismissed] = useState(false);
+  const [outdatedDismissed, setOutdatedDismissed] = useState(false);
   const subSyncedRef = useRef(false);
   const subHoldUntilRef = useRef(0);
+  // 自动无感梯次降级自愈状态机记录：绑定单个 videoPath，记录已试模式并标记是否由智能自动触发，绝不死循环
+  const autoFallbackRef = useRef<{
+    path: string;
+    autoChainActive: boolean;
+    tried: Set<MediaTranscodeMode>;
+    pending: boolean;
+  }>({
+    path: '',
+    autoChainActive: false,
+    tried: new Set(),
+    pending: false,
+  });
 
   useEffect(() => {
     if (!rootRef.current) return;
@@ -109,7 +130,28 @@ export function CinemaView({
 
   useEffect(() => {
     if (activeMedia) {
-      // 回显实际生效模式（避免电视不支持 4K 降级 1080p 后按钮仍谎报 4K 压码）
+      if (autoFallbackRef.current.path !== activeMedia.videoPath) {
+        autoFallbackRef.current = {
+          path: activeMedia.videoPath,
+          autoChainActive: activeMedia.requestedMode === 'auto',
+          tried: new Set([activeMedia.transcodeMode]),
+          pending: false,
+        };
+      } else {
+        autoFallbackRef.current.tried.add(activeMedia.transcodeMode);
+        autoFallbackRef.current.pending = false;
+        if (activeMedia.requestedMode === 'auto') {
+          autoFallbackRef.current.autoChainActive = true;
+        }
+      }
+      // 重置旧会话残留的报错快照，避免新会话首帧轮询前误读上一次 playerError
+      setPos({
+        ...INITIAL_POS,
+        durationSec: activeMedia.durationSec,
+        transcodeMode: activeMedia.transcodeMode,
+        selectedAudioIndex: activeMedia.selectedAudioIndex,
+      });
+      // 回显实际生效模式（若处于自动降级链中则反映当前降级档位，否则对智能自动保持 auto 高亮）
       const syncedMode =
         activeMedia.requestedMode === 'auto' ? 'auto' : activeMedia.transcodeMode;
       onPreferredModeChange(syncedMode);
@@ -120,6 +162,12 @@ export function CinemaView({
       subSyncedRef.current = false;
       subHoldUntilRef.current = 0;
     } else {
+      autoFallbackRef.current = {
+        path: '',
+        autoChainActive: false,
+        tried: new Set(),
+        pending: false,
+      };
       setPos(INITIAL_POS);
     }
   }, [activeMedia, onPreferredModeChange]);
@@ -210,6 +258,11 @@ export function CinemaView({
       return;
     }
     const prevMode = preferredMode;
+    // 用户手动切模式时更新自动降级链状态
+    autoFallbackRef.current.autoChainActive = nextMode === 'auto';
+    if (nextMode === 'auto') {
+      autoFallbackRef.current.tried = new Set();
+    }
     onPreferredModeChange(nextMode);
     if (activeMedia && !pushing) {
       const curEffective =
@@ -228,6 +281,36 @@ export function CinemaView({
         onPreferredModeChange(prevMode);
       }
     }
+  };
+
+  const handleFixFirewallAndReplay = async () => {
+    const ok = await onFixFirewall();
+    if (ok && activeMedia && !pushing) {
+      const replayMode: MediaTranscodeMode =
+        activeMedia.requestedMode === 'auto' ? 'auto' : activeMedia.transcodeMode;
+      await onPushFile(
+        activeMedia.videoPath,
+        activeMedia.subtitlePath,
+        null,
+        replayMode,
+        Math.max(0, pos.relTimeSec),
+        audioIdx,
+      );
+    }
+  };
+
+  const handleRetryCurrentPush = async () => {
+    if (!activeMedia || pushing) return;
+    const replayMode: MediaTranscodeMode =
+      activeMedia.requestedMode === 'auto' ? 'auto' : activeMedia.transcodeMode;
+    await onPushFile(
+      activeMedia.videoPath,
+      activeMedia.subtitlePath,
+      null,
+      replayMode,
+      Math.max(0, pos.relTimeSec),
+      audioIdx,
+    );
   };
 
   const runControl = async (
@@ -323,10 +406,111 @@ export function CinemaView({
         ? bi('已暂停', 'Paused')
         : bi('播放中', 'Playing');
 
-  const tvOutdated =
+  const tvLegacyBeforeHls =
     activeMedia?.tvVersionCode !== undefined &&
     activeMedia?.tvVersionCode !== null &&
     activeMedia.tvVersionCode < 9;
+  const tvOutdated =
+    activeMedia?.tvVersionCode !== undefined &&
+    activeMedia?.tvVersionCode !== null &&
+    activeMedia.tvVersionCode < 10;
+
+  const tvCannot4k = Boolean(
+    tvLegacyBeforeHls ||
+      (activeMedia &&
+        activeMedia.requestedMode === 'compat-4k' &&
+        activeMedia.transcodeMode === 'compat-1080p'),
+  );
+  const compatBtnMode: MediaTranscodeMode =
+    ffmpegCaps?.hevcEncoder && selectedDevice?.appOnline && !tvCannot4k
+      ? 'compat-4k'
+      : 'compat-1080p';
+  const compatActive = preferredMode === 'compat-4k' || preferredMode === 'compat-1080p';
+  const activeCompatEffective =
+    activeMedia?.transcodeMode === 'compat-4k' || activeMedia?.transcodeMode === 'compat-1080p'
+      ? activeMedia.transcodeMode
+      : preferredMode;
+
+  // 智能自动模式下的无感梯次降级自愈引擎：
+  // 遇到真实解码/音轨不支持时自动按 direct → audio-compat → compat-4k → compat-1080p 阶梯续播；
+  // 遇到 network_blocked（防火墙拦截 / 0 请求）绝不盲目降级转码！
+  useEffect(() => {
+    if (!activeMedia || !pos.playerError || pushing || !canTranscode) return;
+    const state = autoFallbackRef.current;
+    if (!state.autoChainActive || state.pending || state.path !== activeMedia.videoPath) {
+      return;
+    }
+    const code = pos.playerErrorCode ?? 'other';
+    if (code === 'network_blocked') {
+      return;
+    }
+    const curMode = activeMedia.transcodeMode;
+    state.tried.add(curMode);
+
+    let nextMode: MediaTranscodeMode | null = null;
+    if (code === 'audio_unsupported' && curMode === 'direct' && !state.tried.has('audio-compat')) {
+      nextMode = 'audio-compat';
+    } else if (
+      code === 'audio_unsupported' ||
+      code === 'video_or_container_unsupported' ||
+      (code === 'other' && curMode === 'direct')
+    ) {
+      if (
+        (curMode === 'direct' || curMode === 'audio-compat') &&
+        compatBtnMode === 'compat-4k' &&
+        !state.tried.has('compat-4k')
+      ) {
+        nextMode = 'compat-4k';
+      } else if (!state.tried.has('compat-1080p')) {
+        nextMode = 'compat-1080p';
+      }
+    } else if (
+      code === 'transcode_failed' &&
+      curMode === 'compat-4k' &&
+      !state.tried.has('compat-1080p')
+    ) {
+      nextMode = 'compat-1080p';
+    }
+
+    if (!nextMode) return;
+    state.tried.add(nextMode);
+    state.pending = true;
+    const resumeSec = Math.max(0, pos.relTimeSec);
+    const modeLabel =
+      nextMode === 'audio-compat'
+        ? bi('无损视频 + 音频兼容流', 'Lossless Video + AAC Audio')
+        : nextMode === 'compat-4k'
+          ? bi('4K GPU 兼容流', '4K GPU Stream')
+          : bi('1080p 兼容流', '1080p Compatible Stream');
+    onToast(
+      bi(
+        `电视硬解受阻，正在自动切换至「${modeLabel}」无缝续播…`,
+        `TV decode blocked — auto-switching to ${modeLabel}…`,
+      ),
+    );
+    void onPushFile(
+      activeMedia.videoPath,
+      activeMedia.subtitlePath,
+      null,
+      nextMode,
+      resumeSec,
+      audioIdx,
+    ).finally(() => {
+      autoFallbackRef.current.pending = false;
+    });
+  }, [
+    activeMedia,
+    audioIdx,
+    bi,
+    canTranscode,
+    compatBtnMode,
+    onPushFile,
+    onToast,
+    pos.playerError,
+    pos.playerErrorCode,
+    pos.relTimeSec,
+    pushing,
+  ]);
 
   const commitSeek = () => {
     if (seekingVal !== null) {
@@ -343,11 +527,21 @@ export function CinemaView({
     }
   };
 
+  const isFirewallUnallowedNow =
+    !firewallAllowed ||
+    (activeMedia?.firewallAllowed === false && pos.firewallAllowed === false);
+  const showFirewallPrewarnBanner = Boolean(
+    activeMedia &&
+      !pos.playerError &&
+      isFirewallUnallowedNow &&
+      (pos.requestCount ?? 0) === 0,
+  );
   const showResumeBanner =
     Boolean(activeMedia?.resumeSec) && !resumeDismissed && pos.relTimeSec < 15 && !isErr;
 
-  // 所有模式遇电视 playerError 均展示报错与降级入口（不再只限于 direct）；原画模式下若建议兼容则显示提示
+  // 所有模式遇电视 playerError 均展示精准报错与自愈操作台；原画模式下若建议兼容则显示提示
   const showErrorBanner = Boolean(activeMedia && pos.playerError);
+  const showOutdatedBanner = Boolean(tvOutdated && !outdatedDismissed);
   const showCompatRecommend = Boolean(
     activeMedia &&
       !pos.playerError &&
@@ -356,31 +550,20 @@ export function CinemaView({
       (isBuffering || pos.relTimeSec === 0),
   );
   // 单槽位互斥横幅优先级（彻底杜绝 800×468 / 680×420 小窗多横幅把播控栏挤出视口裁切）
-  const activeBanner: 'error' | 'resume' | 'outdated' | 'compat' | null = showErrorBanner
-    ? 'error'
-    : showResumeBanner
-      ? 'resume'
-      : tvOutdated
-        ? 'outdated'
-        : showCompatRecommend
-          ? 'compat'
-          : null;
+  const activeBanner: 'error' | 'firewall' | 'resume' | 'outdated' | 'compat' | null =
+    showErrorBanner
+      ? 'error'
+      : showFirewallPrewarnBanner
+        ? 'firewall'
+        : showResumeBanner
+          ? 'resume'
+          : showOutdatedBanner
+            ? 'outdated'
+            : showCompatRecommend
+              ? 'compat'
+              : null;
 
-  const tvCannot4k = Boolean(
-    tvOutdated ||
-      (activeMedia &&
-        activeMedia.requestedMode === 'compat-4k' &&
-        activeMedia.transcodeMode === 'compat-1080p'),
-  );
-  const compatBtnMode: MediaTranscodeMode =
-    ffmpegCaps?.hevcEncoder && selectedDevice?.appOnline && !tvCannot4k
-      ? 'compat-4k'
-      : 'compat-1080p';
-  const compatActive = preferredMode === 'compat-4k' || preferredMode === 'compat-1080p';
-  const activeCompatEffective =
-    activeMedia?.transcodeMode === 'compat-4k' || activeMedia?.transcodeMode === 'compat-1080p'
-      ? activeMedia.transcodeMode
-      : preferredMode;
+  const liveEncoderLabel = pos.encoderLabel || activeMedia?.encoderLabel || '';
 
   return (
     <section className="substage" ref={rootRef}>
@@ -499,22 +682,103 @@ export function CinemaView({
                 <span className="cinema-hint-text" title={pos.playerError}>
                   {pos.playerError}
                 </span>
-                {canTranscode && activeMedia.transcodeMode !== 'compat-1080p' && (
+                <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                  {pos.playerErrorCode === 'network_blocked' ? (
+                    isFirewallUnallowedNow ? (
+                      <button
+                        type="button"
+                        className="diag-mini-btn"
+                        disabled={fixingFirewall || pushing}
+                        onClick={() => void handleFixFirewallAndReplay()}
+                      >
+                        {fixingFirewall || pushing
+                          ? bi('放行重推中…', 'Allowing & Replaying…')
+                          : bi('一键放行并重播', 'Allow Firewall & Replay')}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="diag-mini-btn"
+                        disabled={pushing}
+                        onClick={() => void handleRetryCurrentPush()}
+                      >
+                        {pushing ? bi('重推中…', 'Retrying…') : bi('重推重试', 'Retry')}
+                      </button>
+                    )
+                  ) : pos.playerErrorCode === 'transcode_failed' ||
+                    activeMedia.transcodeMode === 'compat-1080p' ? (
+                    activeMedia.transcodeMode !== 'direct' ? (
+                      <button
+                        type="button"
+                        className="diag-mini-btn"
+                        disabled={pushing}
+                        onClick={() => void handleSwitchMode('direct')}
+                      >
+                        {pushing ? bi('切换中…', 'Switching…') : bi('试播原画', 'Try Direct')}
+                      </button>
+                    ) : null
+                  ) : canTranscode ? (
+                    <button
+                      type="button"
+                      className="diag-mini-btn"
+                      disabled={pushing}
+                      onClick={() =>
+                        void handleSwitchMode(
+                          activeMedia.transcodeMode === 'direct' &&
+                            (pos.playerErrorCode === 'audio_unsupported' ||
+                              /音轨|audio/i.test(pos.playerError ?? ''))
+                            ? 'audio-compat'
+                            : 'compat-1080p',
+                        )
+                      }
+                    >
+                      {pushing
+                        ? bi('切换中…', 'Switching…')
+                        : activeMedia.transcodeMode === 'direct' &&
+                            (pos.playerErrorCode === 'audio_unsupported' ||
+                              /音轨|audio/i.test(pos.playerError ?? ''))
+                          ? bi('仅转音频', 'Audio Compat')
+                          : bi('降级 1080p', 'Use 1080p')}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="mode-kicker"
+                    onClick={onOpenDiagnostics}
+                  >
+                    {bi('排查', 'Diagnose')}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {activeBanner === 'firewall' && (
+              <div className="cinema-hint-bar err">
+                <span className="cinema-hint-text">
+                  {bi(
+                    '当前目录程序尚未放行 Windows 防火墙，电视入站拉取视频流可能被拦截',
+                    'Current executable is not allowed in Windows Firewall; TV pull stream may be blocked',
+                  )}
+                </span>
+                <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
                   <button
                     type="button"
                     className="diag-mini-btn"
-                    disabled={pushing}
-                    onClick={() =>
-                      void handleSwitchMode(
-                        activeMedia.transcodeMode === 'direct' && /音轨|audio/i.test(pos.playerError ?? '')
-                          ? 'audio-compat'
-                          : 'compat-1080p',
-                      )
-                    }
+                    disabled={fixingFirewall || pushing}
+                    onClick={() => void handleFixFirewallAndReplay()}
                   >
-                    {pushing ? bi('切换中…', 'Switching…') : bi('降级 1080p', 'Use 1080p')}
+                    {fixingFirewall || pushing
+                      ? bi('放行重推中…', 'Allowing…')
+                      : bi('一键放行并重播', 'Allow & Replay')}
                   </button>
-                )}
+                  <button
+                    type="button"
+                    className="mode-kicker"
+                    onClick={onOpenDiagnostics}
+                  >
+                    {bi('排查', 'Diagnose')}
+                  </button>
+                </div>
               </div>
             )}
 
@@ -553,13 +817,22 @@ export function CinemaView({
               <div className="cinema-hint-bar">
                 <span className="cinema-hint-text">
                   {bi(
-                    '电视端为旧版，一键升级至 v0.1.8 解锁点播 fMP4 HLS 秒跳、MKV 内嵌字幕与硬件能力自动协商',
-                    'Upgrade TV app to v0.1.8 for fMP4 HLS instant seek, MKV subtitles & auto hardware negotiation',
+                    '电视端有新版 v0.1.9：一键升级解锁 4K 原生超清点播直推、5s 极速连通检测与精准故障细分',
+                    'Upgrade TV app to v0.1.9 for native 4K VOD Direct Play, fast 5s probe & precise diagnostics',
                   )}
                 </span>
-                <button type="button" className="diag-mini-btn" onClick={onOpenAdb}>
-                  {bi('一键升级', 'Upgrade')}
-                </button>
+                <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                  <button type="button" className="diag-mini-btn" onClick={onOpenAdb}>
+                    {bi('一键升级', 'Upgrade')}
+                  </button>
+                  <button
+                    type="button"
+                    className="mode-kicker"
+                    onClick={() => setOutdatedDismissed(true)}
+                  >
+                    {bi('忽略', 'Dismiss')}
+                  </button>
+                </div>
               </div>
             )}
 
@@ -600,8 +873,8 @@ export function CinemaView({
               />
               <div className="cinema-time-row num">
                 <span>{formatDuration(displaySec)}</span>
-                <span data-tip={activeMedia.decisionReason ?? activeMedia.encoderLabel}>
-                  {activeMedia.encoderLabel}
+                <span data-tip={activeMedia.decisionReason ?? liveEncoderLabel}>
+                  {liveEncoderLabel}
                 </span>
                 <span>{maxSec > 1 ? formatDuration(maxSec) : '--:--'}</span>
               </div>
@@ -658,7 +931,7 @@ export function CinemaView({
                     {subIdx >= 0 ? bi(`字幕 ${subIdx + 1}`, `Sub ${subIdx + 1}`) : bi('字幕关', 'Sub Off')}
                   </button>
                 )}
-                {activeMedia.viaTvApp && !tvOutdated && (
+                {activeMedia.viaTvApp && !tvLegacyBeforeHls && (
                   <button
                     type="button"
                     className="dock-btn num"

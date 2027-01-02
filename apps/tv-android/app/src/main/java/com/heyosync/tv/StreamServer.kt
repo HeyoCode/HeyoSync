@@ -317,6 +317,9 @@ class StreamServer(
             val avcLimits = LowLatencyVideoDecoder.queryHardwareAvcLimits(context)
             val hevcLimits = LowLatencyVideoDecoder.queryHardwareHevcLimits(context)
             val hevcMain10 = LowLatencyVideoDecoder.queryHardwareHevcMain10(context)
+            val vodAvcLimits = LowLatencyVideoDecoder.queryVodAvcLimits(context)
+            val vodHevcLimits = LowLatencyVideoDecoder.queryVodHevcLimits(context)
+            val vodHevcMain10 = LowLatencyVideoDecoder.queryVodHevcMain10(context)
             val supportsHdr10 = LowLatencyVideoDecoder.queryDisplayHdr10(context)
             val supportsDolbyVision = LowLatencyVideoDecoder.queryDisplayDolbyVision(context)
             val totalRamMb = LowLatencyVideoDecoder.queryTotalRamMb(context)
@@ -353,6 +356,13 @@ class StreamServer(
                     put("hevc_max_blocks_per_sec", hevcLimits[2])
                 }
                 put("hevc_main10", hevcMain10)
+                put("vod_max_width", vodAvcLimits[0])
+                put("vod_max_height", vodAvcLimits[1])
+                if (vodHevcLimits != null) {
+                    put("vod_hevc_max_width", vodHevcLimits[0])
+                    put("vod_hevc_max_height", vodHevcLimits[1])
+                }
+                put("vod_hevc_main10", vodHevcMain10)
                 put("supports_hdr10", supportsHdr10)
                 put("supports_dolby_vision", supportsDolbyVision)
                 put("total_ram_mb", totalRamMb)

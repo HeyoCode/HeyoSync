@@ -50,6 +50,11 @@ pub struct TvHelloAck {
     pub hevc_max_height: Option<u32>,
     pub hevc_max_blocks_per_sec: Option<u64>,
     pub hevc_main10: bool,
+    pub vod_max_width: Option<u32>,
+    pub vod_max_height: Option<u32>,
+    pub vod_hevc_max_width: Option<u32>,
+    pub vod_hevc_max_height: Option<u32>,
+    pub vod_hevc_main10: Option<bool>,
     pub supports_hdr10: bool,
     pub supports_dolby_vision: bool,
     pub total_ram_mb: u32,
@@ -151,6 +156,7 @@ impl PendingPinSession {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum TvConnectOutcome {
     Connected(TvStreamClient),
     PinPending(PendingPinSession),
@@ -295,6 +301,27 @@ impl TvStreamClient {
             .get("hevc_main10")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let vod_max_width = resp
+            .get("vod_max_width")
+            .and_then(Value::as_u64)
+            .map(|v| v as u32)
+            .filter(|&w| w >= 1280);
+        let vod_max_height = resp
+            .get("vod_max_height")
+            .and_then(Value::as_u64)
+            .map(|v| v as u32)
+            .filter(|&h| h >= 720);
+        let vod_hevc_max_width = resp
+            .get("vod_hevc_max_width")
+            .and_then(Value::as_u64)
+            .map(|v| v as u32)
+            .filter(|&w| w >= 1280);
+        let vod_hevc_max_height = resp
+            .get("vod_hevc_max_height")
+            .and_then(Value::as_u64)
+            .map(|v| v as u32)
+            .filter(|&h| h >= 720);
+        let vod_hevc_main10 = resp.get("vod_hevc_main10").and_then(Value::as_bool);
         let supports_hdr10 = resp
             .get("supports_hdr10")
             .and_then(Value::as_bool)
@@ -344,6 +371,11 @@ impl TvStreamClient {
             hevc_max_height,
             hevc_max_blocks_per_sec,
             hevc_main10,
+            vod_max_width,
+            vod_max_height,
+            vod_hevc_max_width,
+            vod_hevc_max_height,
+            vod_hevc_main10,
             supports_hdr10,
             supports_dolby_vision,
             total_ram_mb,

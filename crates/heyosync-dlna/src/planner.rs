@@ -102,6 +102,43 @@ fn is_video_copy_safe_for_remux(video_codec: Option<&str>) -> bool {
     matches!(video_codec, Some("h264" | "hevc" | "h265"))
 }
 
+/// 方向无关的解码器分辨率边界核验（自动对齐长边与短边，确保竖屏 `2160×3840` / `1080×1920` 不被横屏上限误杀）
+pub fn fits_decoder_bounds(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> bool {
+    if max_w == 0 || max_h == 0 {
+        return false;
+    }
+    let (src_long, src_short) = if src_w >= src_h {
+        (src_w, src_h)
+    } else {
+        (src_h, src_w)
+    };
+    let (lim_long, lim_short) = if max_w >= max_h {
+        (max_w, max_h)
+    } else {
+        (max_h, max_w)
+    };
+    src_long <= lim_long && src_short <= lim_short
+}
+
+fn probe_can_use_cuda_full(probe: &MediaProbeInfo) -> bool {
+    if probe.width.is_none() || probe.height.is_none() || probe.rotation_deg.rem_euclid(360) != 0 {
+        return false;
+    }
+    match probe.video_codec.as_deref() {
+        Some("h264") => match probe.pix_fmt.as_deref() {
+            Some("yuv420p" | "yuvj420p" | "nv12") => true,
+            Some(_) => false,
+            None => !probe.is_10bit_or_hdr,
+        },
+        Some("hevc" | "h265") => match probe.pix_fmt.as_deref() {
+            Some("yuv420p" | "yuvj420p" | "nv12" | "yuv420p10le" | "p010le" | "p010") => true,
+            Some(_) => false,
+            None => true,
+        },
+        _ => false,
+    }
+}
+
 /// 按源片信息、电视硬件能力、用户偏好与本机 FFmpeg GPU 能力，计算出最稳妥的高画质播放方案
 pub fn decide_playback_plan(
     probe: &MediaProbeInfo,
@@ -149,10 +186,13 @@ pub fn decide_playback_plan(
     }
 
     let is_hdr_source = probe.is_hdr_pq_hlg && !probe.is_dv_profile5;
+    let cuda_ok = probe_can_use_cuda_full(probe);
     // 必须结合 use_hls（含 duration_sec > 0），避免无时长视频产出 Transcode4kHevc + LegacyTs 货不对板
     let tv_supports_4k_hevc = use_hls
         && tv_caps.is_some_and(|c| {
-            c.supports_hevc && c.max_hevc_width >= 3840 && c.max_hevc_height >= 2160
+            c.supports_hevc
+                && c.max_hevc_width.max(c.max_hevc_height) >= 3840
+                && c.max_hevc_width.min(c.max_hevc_height) >= 2160
         });
     let can_encode_4k_hevc = tv_supports_4k_hevc && ffmpeg.hevc_encoder.is_some();
     let preserve_hdr10_for_4k = is_hdr_source
@@ -161,10 +201,16 @@ pub fn decide_playback_plan(
 
     let build_4k_plan = |reason: String| -> PlaybackPlan {
         let hevc_enc = ffmpeg.hevc_encoder.as_deref().unwrap_or("hevc");
-        let label = if preserve_hdr10_for_4k {
+        let need_hdr_to_sdr =
+            (probe.is_hdr_pq_hlg || probe.is_dv_profile5) && !preserve_hdr10_for_4k;
+        let label = if preserve_hdr10_for_4k && ffmpeg.cuda_hevc_pipeline && cuda_ok {
+            format!("4K HDR10 全 GPU 零拷贝 (CUDA+HEVC · {proto_tag})")
+        } else if preserve_hdr10_for_4k {
             format!("4K HDR10 HEVC 硬编 ({hevc_enc} · {proto_tag})")
-        } else if (probe.is_hdr_pq_hlg || probe.is_dv_profile5) && ffmpeg.vulkan_libplacebo_hevc {
+        } else if need_hdr_to_sdr && ffmpeg.vulkan_libplacebo_hevc {
             format!("4K HEVC GPU 映射 ({hevc_enc} · {proto_tag})")
+        } else if !need_hdr_to_sdr && ffmpeg.cuda_hevc_pipeline && cuda_ok {
+            format!("4K 全 GPU 零拷贝 (CUDA+HEVC · {proto_tag})")
         } else {
             format!("4K HEVC 硬编 ({hevc_enc} · {proto_tag})")
         };
@@ -187,7 +233,7 @@ pub fn decide_playback_plan(
                 "1080p Vulkan GPU HDR 映射 ({} · {proto_tag})",
                 ffmpeg.video_encoder
             )
-        } else if ffmpeg.cuda_full_pipeline && probe.width.is_some() {
+        } else if ffmpeg.cuda_full_pipeline && cuda_ok {
             format!("1080p 全 GPU 极速转码 (CUDA+NVENC · {proto_tag})")
         } else if ffmpeg.is_hardware {
             format!("1080p 硬件转码 ({} · {proto_tag})", ffmpeg.video_encoder)
@@ -249,7 +295,16 @@ pub fn decide_playback_plan(
 
     // 4. 智能自动决策（Auto）
     let Some(tv) = tv_caps else {
-        // 免装 DLNA 电视无硬件画像：默认零转码原画直推，高危原盘通过前端推荐条提示一键切换
+        // 免装 DLNA 电视无硬件画像：对电视自带 DLNA 极难硬解的必败规格（AV1/VP9/H.264 10-bit/DV5）自动启用兼容流保护
+        if matches!(probe.video_codec.as_deref(), Some("av1" | "vp9"))
+            || probe.is_dv_profile5
+            || (probe.video_codec.as_deref() == Some("h264") && probe.is_10bit_or_hdr)
+        {
+            return build_1080p_plan(format!(
+                "检测到电视自带 DLNA 极易拒播的规格（{}），已自动启用 1080p 实时兼容流",
+                probe.video_codec.as_deref().unwrap_or("DV5/10-bit")
+            ));
+        }
         return PlaybackPlan {
             tier: PlaybackTier::DirectPlay,
             protocol: StreamProtocol::HttpRange,
@@ -272,8 +327,7 @@ pub fn decide_playback_plan(
         };
     }
 
-    let src_w = probe.width.unwrap_or(1920);
-    let src_h = probe.height.unwrap_or(1080);
+    let (src_w, src_h) = probe.effective_display_dims().unwrap_or((1920, 1080));
     let total_bitrate_mbps = probe.bitrate_mbps.unwrap_or(0.0);
     // 单轨 DirectStream 仅传输 1 路视频 + 0.32 Mbps AAC：按真实选中轨之外的副音轨区分估算（并设上限防低估视频码率）
     let mut audio_overhead_est = 0.0f32;
@@ -306,7 +360,7 @@ pub fn decide_playback_plan(
     let mut video_blocker: Option<String> = None;
     match probe.video_codec.as_deref() {
         Some("h264") => {
-            if src_w > tv.max_avc_width || src_h > tv.max_avc_height {
+            if !fits_decoder_bounds(src_w, src_h, tv.max_avc_width, tv.max_avc_height) {
                 video_blocker = Some(format!(
                     "源片 {src_w}×{src_h} 超出电视 H.264 硬解上限 ({}×{})",
                     tv.max_avc_width, tv.max_avc_height
@@ -318,7 +372,7 @@ pub fn decide_playback_plan(
         Some("hevc" | "h265") => {
             if !tv.supports_hevc {
                 video_blocker = Some("当前电视不支持 HEVC (H.265) 硬件解码".to_string());
-            } else if src_w > tv.max_hevc_width || src_h > tv.max_hevc_height {
+            } else if !fits_decoder_bounds(src_w, src_h, tv.max_hevc_width, tv.max_hevc_height) {
                 video_blocker = Some(format!(
                     "源片 {src_w}×{src_h} 超出电视 HEVC 硬解上限 ({}×{})",
                     tv.max_hevc_width, tv.max_hevc_height
@@ -400,7 +454,8 @@ pub fn decide_playback_plan(
 
     // Tier 2A / 2B: 视频受限 → 优先 4K HEVC（若电视与本机支持且源片 > 1080p），否则 1080p H.264
     let why = video_blocker.unwrap_or_default();
-    if can_encode_4k_hevc && (src_w > 1920 || src_h > 1080) {
+    let is_above_1080p = src_w.max(src_h) > 1920 || src_w.min(src_h) > 1080;
+    if can_encode_4k_hevc && is_above_1080p {
         return build_4k_plan(format!("{why}；已自动切至 4K HEVC GPU 智能压码保留超清画质"));
     }
 
@@ -420,6 +475,7 @@ mod tests {
             video_encoder: "h264_nvenc".into(),
             is_hardware: true,
             cuda_full_pipeline: true,
+            cuda_hevc_pipeline: true,
             hdr_tonemap_filter: true,
             hevc_encoder: Some("hevc_nvenc".into()),
             hevc_10bit: true,
@@ -741,5 +797,101 @@ mod tests {
             &full_gpu_caps(),
         );
         assert_eq!(plan.tier, PlaybackTier::DirectStream);
+    }
+
+    #[test]
+    fn portrait_4k_and_portrait_1080p_hit_zero_transcode_direct_play_and_dlna_guards_av1() {
+        // 1. 用户实测场景：35.3MB · H.264 · 2160×3840 竖屏 4K · 16.6 Mbps · 无音轨 → 4K 电视直接零转码原画直推
+        let portrait_4k = MediaProbeInfo {
+            duration_sec: 18,
+            bitrate_mbps: Some(16.6),
+            video_codec: Some("h264".into()),
+            pix_fmt: Some("yuv420p".into()),
+            width: Some(2160),
+            height: Some(3840),
+            no_audio_stream: true,
+            ..MediaProbeInfo::default()
+        };
+        let plan_p4k = decide_playback_plan(
+            &portrait_4k,
+            Some(&mitv4_caps()),
+            MediaTranscodeMode::Auto,
+            0,
+            &full_gpu_caps(),
+        );
+        assert_eq!(plan_p4k.tier, PlaybackTier::DirectPlay);
+        assert_eq!(plan_p4k.protocol, StreamProtocol::HttpRange);
+
+        // 2. 手机拍摄带 90° 旋转矩阵的 3840×2160 视频（显示为 2160×3840）同样命中 Tier 0 原画直推
+        let mut rotated_4k = portrait_4k.clone();
+        rotated_4k.width = Some(3840);
+        rotated_4k.height = Some(2160);
+        rotated_4k.rotation_deg = 90;
+        let plan_rot = decide_playback_plan(
+            &rotated_4k,
+            Some(&mitv4_caps()),
+            MediaTranscodeMode::Auto,
+            0,
+            &full_gpu_caps(),
+        );
+        assert_eq!(plan_rot.tier, PlaybackTier::DirectPlay);
+
+        // 3. 竖屏 1080×1920 在老 1080p 电视（max_avc = 1920×1080）上亦正常命中原画直推
+        let mut tv_1080 = mitv4_caps();
+        tv_1080.max_avc_width = 1920;
+        tv_1080.max_avc_height = 1080;
+        let portrait_1080 = MediaProbeInfo {
+            duration_sec: 60,
+            bitrate_mbps: Some(8.0),
+            video_codec: Some("h264".into()),
+            width: Some(1080),
+            height: Some(1920),
+            ..MediaProbeInfo::default()
+        };
+        let plan_p1080 = decide_playback_plan(
+            &portrait_1080,
+            Some(&tv_1080),
+            MediaTranscodeMode::Auto,
+            0,
+            &full_gpu_caps(),
+        );
+        assert_eq!(plan_p1080.tier, PlaybackTier::DirectPlay);
+
+        // 4. 免装 DLNA (tv_caps = None) 遇到 AV1 或 H.264 10-bit 自动保护性切入 1080p 兼容流
+        let av1_probe = MediaProbeInfo {
+            duration_sec: 120,
+            bitrate_mbps: Some(10.0),
+            video_codec: Some("av1".into()),
+            width: Some(1920),
+            height: Some(1080),
+            ..MediaProbeInfo::default()
+        };
+        let plan_dlna_av1 = decide_playback_plan(
+            &av1_probe,
+            None,
+            MediaTranscodeMode::Auto,
+            0,
+            &full_gpu_caps(),
+        );
+        assert_eq!(plan_dlna_av1.tier, PlaybackTier::Transcode1080pH264);
+
+        let h264_10bit_probe = MediaProbeInfo {
+            duration_sec: 120,
+            bitrate_mbps: Some(10.0),
+            video_codec: Some("h264".into()),
+            pix_fmt: Some("yuv420p10le".into()),
+            is_10bit_or_hdr: true,
+            width: Some(1920),
+            height: Some(1080),
+            ..MediaProbeInfo::default()
+        };
+        let plan_dlna_hi10 = decide_playback_plan(
+            &h264_10bit_probe,
+            None,
+            MediaTranscodeMode::Auto,
+            0,
+            &full_gpu_caps(),
+        );
+        assert_eq!(plan_dlna_hi10.tier, PlaybackTier::Transcode1080pH264);
     }
 }

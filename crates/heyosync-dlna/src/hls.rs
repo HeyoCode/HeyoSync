@@ -7,8 +7,8 @@
 use crate::planner::{PlaybackPlan, PlaybackTier};
 use crate::transcode::{
     build_software_or_hybrid_vf_ext, build_vulkan_placebo_vf, compute_target_dims,
-    detect_ffmpeg_capabilities, FfmpegCapabilities, ProbedSubtitleTrack, StderrRingDrain,
-    TranscodeBackend, TranscodeMediaMeta,
+    detect_ffmpeg_capabilities, pick_h264_level_and_fps_cap, FfmpegCapabilities,
+    ProbedSubtitleTrack, StderrRingDrain, TranscodeBackend, TranscodeMediaMeta,
 };
 use heyosync_core::append_log_line;
 use std::collections::HashMap;
@@ -339,6 +339,19 @@ impl HlsSession {
             .and_then(|g| g.clone())
     }
 
+    /// 异步非阻塞预热首播分片（与电视播放器初始化及拉取 master.m3u8 并行，大幅压缩首屏等待）
+    pub fn spawn_warmup(self: &Arc<Self>) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let sess = Arc::clone(self);
+        tokio::spawn(async move {
+            if !sess.closed.load(Ordering::Acquire) {
+                let _ = sess.ensure_worker_covering(sess.initial_seg).await;
+            }
+        });
+    }
+
     pub fn uses_chunked_embedded_subs(&self) -> bool {
         self.meta.file_size_bytes >= EMBEDDED_SUB_CHUNK_THRESHOLD_BYTES
             && self.meta.duration_sec > EMBEDDED_SUB_CHUNK_SEC
@@ -381,33 +394,43 @@ impl HlsSession {
             ));
         }
 
+        let disp_dims = self.meta.effective_display_dims();
+        let (_, h264_codec, _) = pick_h264_level_and_fps_cap(self.meta.fps);
+        let with_audio_codec = |vc: &str| -> String {
+            if self.meta.no_audio_stream {
+                vc.to_string()
+            } else {
+                format!("{vc},mp4a.40.2")
+            }
+        };
+
         let (bw, res_str, codecs) = match self.plan.tier {
             PlaybackTier::DirectStream => {
-                let (w, h) = self.meta.src_dims.unwrap_or((3840, 2160));
+                let (w, h) = disp_dims.unwrap_or((3840, 2160));
                 let vc = if matches!(self.meta.video_codec.as_deref(), Some("hevc" | "h265")) {
                     "hvc1.1.6.L150.90"
                 } else {
-                    "avc1.640029"
+                    h264_codec
                 };
-                (36_000_000u64, format!(",RESOLUTION={w}x{h}"), format!("{vc},mp4a.40.2"))
+                (36_000_000u64, format!(",RESOLUTION={w}x{h}"), with_audio_codec(vc))
             }
             PlaybackTier::Transcode4kHevc => {
                 let (w, h) =
-                    compute_target_dims(self.meta.src_dims, 3840, 2160).unwrap_or((3840, 2160));
+                    compute_target_dims(disp_dims, 3840, 2160).unwrap_or((3840, 2160));
                 let vc = if self.plan.preserve_hdr10 {
                     "hvc1.2.4.L150.90"
                 } else {
                     "hvc1.1.6.L150.90"
                 };
-                (22_000_000u64, format!(",RESOLUTION={w}x{h}"), format!("{vc},mp4a.40.2"))
+                (22_000_000u64, format!(",RESOLUTION={w}x{h}"), with_audio_codec(vc))
             }
             PlaybackTier::Transcode1080pH264 | PlaybackTier::DirectPlay => {
                 let (w, h) =
-                    compute_target_dims(self.meta.src_dims, 1920, 1080).unwrap_or((1920, 1080));
+                    compute_target_dims(disp_dims, 1920, 1080).unwrap_or((1920, 1080));
                 (
                     12_000_000u64,
                     format!(",RESOLUTION={w}x{h}"),
-                    "avc1.640029,mp4a.40.2".to_string(),
+                    with_audio_codec(h264_codec),
                 )
             }
         };
@@ -512,7 +535,7 @@ impl HlsSession {
         }
 
         // 拿启停门锁后先复查 init.mp4 与是否已有任意活跃 worker，彻底避免并发误杀非 0 起点 worker
-        let need_spawn = {
+        {
             let _gate = self.spawn_gate.lock().await;
             if self.closed.load(Ordering::Acquire) {
                 return Err("HLS 会话已关闭".to_string());
@@ -539,12 +562,8 @@ impl HlsSession {
             if !has_running {
                 drop(ws);
                 self.ensure_worker_covering_locked(self.initial_seg).await?;
-                false
-            } else {
-                // 已有并发请求起好了 worker，不覆盖它，释放门锁等它发布 init.mp4
-                true
             }
-        };
+        }
 
         if tokio::fs::metadata(&init_path)
             .await
@@ -553,8 +572,8 @@ impl HlsSession {
             return Ok(init_path);
         }
 
-        let wait_secs = if need_spawn { 14 } else { 4 };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+        // 若并发请求正在等待另一 worker 产出并原子发布 init.mp4，留足 15s 预算（就绪即被 worker_notify 瞬时唤醒）
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         while tokio::time::Instant::now() < deadline {
             if self.closed.load(Ordering::Acquire) {
                 return Err("HLS 会话已关闭".to_string());
@@ -1284,7 +1303,9 @@ impl HlsSession {
     fn build_backend_candidates(&self, caps: &FfmpegCapabilities) -> Vec<BackendCandidate> {
         let want_hdr_map =
             (self.meta.is_hdr_pq_hlg || self.meta.is_dv_profile5) && !self.plan.preserve_hdr10;
-        let is_4k_src = self.meta.src_dims.is_some_and(|(w, h)| w >= 3000 || h >= 1800);
+        let disp_dims = self.meta.effective_display_dims();
+        let is_4k_src = disp_dims.is_some_and(|(w, h)| w.max(h) >= 3000 || w.min(h) >= 1800);
+        let cuda_ok = self.meta.can_use_cuda_full();
         let mut list = Vec::new();
         match self.plan.tier {
             PlaybackTier::DirectStream => {
@@ -1318,6 +1339,16 @@ impl HlsSession {
             PlaybackTier::Transcode4kHevc => {
                 let hevc_name = caps.hevc_encoder.as_deref().unwrap_or("hevc");
                 if self.plan.preserve_hdr10 && caps.hevc_10bit && caps.hevc_encoder.is_some() {
+                    if caps.cuda_hevc_pipeline && cuda_ok {
+                        list.push(BackendCandidate {
+                            effective_tier: PlaybackTier::Transcode4kHevc,
+                            backend: TranscodeBackend::CudaFull,
+                            use_hevc: true,
+                            preserve_hdr10: true,
+                            apply_zscale_tonemap: false,
+                            label: "4K HDR10 全 GPU 零拷贝 (CUDA+HEVC · fMP4 HLS)".to_string(),
+                        });
+                    }
                     list.push(BackendCandidate {
                         effective_tier: PlaybackTier::Transcode4kHevc,
                         backend: TranscodeBackend::HybridHw,
@@ -1335,6 +1366,20 @@ impl HlsSession {
                         preserve_hdr10: false,
                         apply_zscale_tonemap: false,
                         label: format!("4K HEVC Vulkan GPU 映射 ({hevc_name} · fMP4 HLS)"),
+                    });
+                }
+                if !want_hdr_map
+                    && !self.plan.preserve_hdr10
+                    && caps.cuda_hevc_pipeline
+                    && cuda_ok
+                {
+                    list.push(BackendCandidate {
+                        effective_tier: PlaybackTier::Transcode4kHevc,
+                        backend: TranscodeBackend::CudaFull,
+                        use_hevc: true,
+                        preserve_hdr10: false,
+                        apply_zscale_tonemap: false,
+                        label: "4K 全 GPU 零拷贝 (CUDA+HEVC · fMP4 HLS)".to_string(),
                     });
                 }
                 if caps.hevc_encoder.is_some() {
@@ -1360,7 +1405,7 @@ impl HlsSession {
                         label: format!("1080p Vulkan GPU 映射兜底 ({} · fMP4 HLS)", caps.video_encoder),
                     });
                 }
-                if caps.cuda_full_pipeline && self.meta.src_dims.is_some() {
+                if caps.cuda_full_pipeline && cuda_ok {
                     list.push(BackendCandidate {
                         effective_tier: PlaybackTier::Transcode1080pH264,
                         backend: TranscodeBackend::CudaFull,
@@ -1404,7 +1449,7 @@ impl HlsSession {
                         label: format!("1080p HDR 映射硬编 ({} · fMP4 HLS)", caps.video_encoder),
                     });
                 }
-                if caps.cuda_full_pipeline && self.meta.src_dims.is_some() {
+                if caps.cuda_full_pipeline && cuda_ok {
                     list.push(BackendCandidate {
                         effective_tier: PlaybackTier::Transcode1080pH264,
                         backend: TranscodeBackend::CudaFull,
@@ -1693,8 +1738,12 @@ fn build_hls_ffmpeg_args_ext(
     let start_sec = start_seg as u64 * HLS_SEG_DURATION_SEC;
     let is_direct_stream = tier == PlaybackTier::DirectStream;
     let max_box = if use_hevc { (3840, 2160) } else { (1920, 1080) };
-    let target_dims = compute_target_dims(meta.src_dims, max_box.0, max_box.1);
-    let skip_scale = target_dims.is_some() && target_dims == meta.src_dims;
+    let disp_dims = meta.effective_display_dims();
+    let target_dims = compute_target_dims(disp_dims, max_box.0, max_box.1);
+    let skip_scale = meta.rotation_deg.rem_euclid(360) == 0
+        && target_dims.is_some()
+        && target_dims == disp_dims;
+    let (h264_level, _, fps_cap) = pick_h264_level_and_fps_cap(meta.fps);
     let safe_audio_index = if audio_index < meta.audio_track_channels.len() {
         audio_index
     } else {
@@ -1756,8 +1805,18 @@ fn build_hls_ffmpeg_args_ext(
         video_path.to_string_lossy().into_owned(),
         "-map".to_string(),
         "0:V:0".to_string(),
-        "-map".to_string(),
-        format!("0:a:{safe_audio_index}?"),
+    ]);
+    if meta.no_audio_stream {
+        args.push("-an".to_string());
+    } else {
+        args.extend(["-map".to_string(), format!("0:a:{safe_audio_index}?")]);
+    }
+    if !is_direct_stream {
+        if let Some(max_fps) = fps_cap {
+            args.extend(["-r".to_string(), max_fps.to_string()]);
+        }
+    }
+    args.extend([
         "-sn".to_string(),
         "-dn".to_string(),
         "-avoid_negative_ts".to_string(),
@@ -1773,9 +1832,9 @@ fn build_hls_ffmpeg_args_ext(
         }
     } else {
         // -g 略大于 4s 帧数避免 3.99s 提前切 GOP，全部关键帧由 -force_key_frames + 硬件强制 IDR 精准落在 4.000s 边界
-        let gop = ((meta.fps.unwrap_or(24.0) as f64 * HLS_SEG_DURATION_SEC as f64).ceil() as u32
-            + 4)
-        .clamp(60, 260);
+        let eff_fps = fps_cap.map(|c| c as f32).or(meta.fps).unwrap_or(24.0);
+        let gop =
+            ((eff_fps as f64 * HLS_SEG_DURATION_SEC as f64).ceil() as u32 + 4).clamp(60, 260);
         args.extend([
             "-force_key_frames".to_string(),
             format!("expr:gte(t,n_forced*{HLS_SEG_DURATION_SEC})"),
@@ -1797,6 +1856,18 @@ fn build_hls_ffmpeg_args_ext(
                         "-color_range".to_string(),
                         "tv".to_string(),
                     ]);
+                }
+                TranscodeBackend::CudaFull => {
+                    // 4K HEVC 全 GPU 零拷贝（10-bit HDR10 走 p010 + main10，8-bit SDR 走 nv12，全程 0 PCIe 帧回读）
+                    let (tw, th) = target_dims.unwrap_or((3840, 2160));
+                    let surf_fmt = if preserve_hdr10 { "p010" } else { "nv12" };
+                    args.extend([
+                        "-vf".to_string(),
+                        format!("scale_cuda={tw}:{th}:format={surf_fmt}"),
+                    ]);
+                    if preserve_hdr10 {
+                        args.extend(["-profile:v".to_string(), "main10".to_string()]);
+                    }
                 }
                 _ => {
                     if preserve_hdr10 {
@@ -1956,7 +2027,7 @@ fn build_hls_ffmpeg_args_ext(
                         "-profile:v".to_string(),
                         "high".to_string(),
                         "-level".to_string(),
-                        "4.1".to_string(),
+                        h264_level.to_string(),
                         "-b:v".to_string(),
                         "10M".to_string(),
                         "-maxrate".to_string(),
@@ -2012,7 +2083,7 @@ fn build_hls_ffmpeg_args_ext(
                         "-profile:v".to_string(),
                         "high".to_string(),
                         "-level".to_string(),
-                        "4.1".to_string(),
+                        h264_level.to_string(),
                         "-crf".to_string(),
                         "21".to_string(),
                         "-maxrate".to_string(),
@@ -2029,29 +2100,33 @@ fn build_hls_ffmpeg_args_ext(
         }
     }
 
-    let resample_tail = if is_direct_stream {
-        "aresample=async=1"
-    } else {
-        "aresample=async=1:first_pts=0"
-    };
-    let af_expr = if src_audio_channels >= 6 {
-        format!(
-            "pan=stereo|FL<0.5*FL+0.707*FC+0.35*BL+0.35*SL+0.25*LFE|FR<0.5*FR+0.707*FC+0.35*BR+0.35*SR+0.25*LFE,{resample_tail}"
-        )
-    } else {
-        resample_tail.to_string()
-    };
+    if !meta.no_audio_stream {
+        let resample_tail = if is_direct_stream {
+            "aresample=async=1"
+        } else {
+            "aresample=async=1:first_pts=0"
+        };
+        let af_expr = if src_audio_channels >= 6 {
+            format!(
+                "pan=stereo|FL<0.5*FL+0.707*FC+0.35*BL+0.35*SL+0.25*LFE|FR<0.5*FR+0.707*FC+0.35*BR+0.35*SR+0.25*LFE,{resample_tail}"
+            )
+        } else {
+            resample_tail.to_string()
+        };
+        args.extend([
+            "-af".to_string(),
+            af_expr,
+            "-c:a".to_string(),
+            "aac".to_string(),
+            "-ac".to_string(),
+            "2".to_string(),
+            "-ar".to_string(),
+            "48000".to_string(),
+            "-b:a".to_string(),
+            "320k".to_string(),
+        ]);
+    }
     args.extend([
-        "-af".to_string(),
-        af_expr,
-        "-c:a".to_string(),
-        "aac".to_string(),
-        "-ac".to_string(),
-        "2".to_string(),
-        "-ar".to_string(),
-        "48000".to_string(),
-        "-b:a".to_string(),
-        "320k".to_string(),
         "-output_ts_offset".to_string(),
         start_sec.to_string(),
         "-f".to_string(),
@@ -2580,6 +2655,7 @@ mod tests {
             video_encoder: "h264_nvenc".into(),
             is_hardware: true,
             cuda_full_pipeline: true,
+            cuda_hevc_pipeline: true,
             hdr_tonemap_filter: true,
             hevc_encoder: Some("hevc_nvenc".into()),
             hevc_10bit: true,
@@ -2698,5 +2774,134 @@ mod tests {
         let vtt = convert_subtitle_bytes_to_vtt(ass_dbl.as_bytes(), "ass");
         assert!(vtt.contains("中文字幕\nEnglish line"));
         assert!(!vtt.contains("中文字幕\n\nEnglish line"));
+    }
+
+    #[tokio::test]
+    async fn silent_60fps_video_omits_aac_codec_and_slices_cleanly_with_real_ffmpeg() {
+        let meta = TranscodeMediaMeta {
+            duration_sec: 3,
+            fps: Some(60.0),
+            video_codec: Some("h264".into()),
+            pix_fmt: Some("yuv420p".into()),
+            src_dims: Some((2160, 3840)),
+            no_audio_stream: true,
+            ..TranscodeMediaMeta::default()
+        };
+        let plan = PlaybackPlan {
+            tier: PlaybackTier::Transcode1080pH264,
+            protocol: StreamProtocol::VodHls,
+            effective_mode: MediaTranscodeMode::Compat1080p,
+            preserve_hdr10: false,
+            label: "1080p".into(),
+            reason: "test".into(),
+        };
+        let caps = detect_ffmpeg_capabilities();
+
+        // 1. 纯逻辑契约断言：竖屏对称分辨率 1080x1920 + Level 4.2 (avc1.64002a) + 无音轨禁写 mp4a.40.2 与 -c:a
+        let args = build_hls_ffmpeg_args_ext(
+            Path::new("silent_60.mp4"),
+            PlaybackTier::Transcode1080pH264,
+            TranscodeBackend::HybridHw,
+            false,
+            false,
+            false,
+            0,
+            0,
+            &meta,
+            &caps,
+            "init_1.mp4",
+            Path::new("seg_%d.m4s"),
+            Path::new("ff_1.m3u8"),
+        );
+        assert!(args.contains(&"-an".to_string()));
+        assert!(!args.contains(&"-c:a".to_string()));
+        let lvl_idx = args.iter().position(|a| a == "-level").unwrap();
+        assert_eq!(args[lvl_idx + 1], "4.2");
+
+        let dummy_sess = HlsSession::create(
+            format!("silent-pl-{}", uuid::Uuid::new_v4().simple()),
+            PathBuf::from("silent_60.mp4"),
+            None,
+            meta,
+            plan.clone(),
+            0,
+            0,
+        )
+        .unwrap();
+        let master = dummy_sess.render_master_playlist();
+        assert!(master.contains("RESOLUTION=1080x1920"));
+        assert!(master.contains("CODECS=\"avc1.64002a\""));
+        assert!(!master.contains("mp4a.40.2"), "无音轨视频严禁在 master.m3u8 虚报 AAC 音轨");
+        dummy_sess.stop_and_cleanup().await;
+
+        // 2. 若本机装有 FFmpeg，真刀真枪实测生成 1080p@60fps 无音轨 MP4 并走通 HlsSession 首片预热与切片落盘
+        let Some(ref ffmpeg_bin) = caps.ffmpeg_path else {
+            return;
+        };
+        let tmp_mp4 = std::env::temp_dir().join(format!(
+            "heyosync_silent60_{}.mp4",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let gen_status = TokioCommand::new(ffmpeg_bin)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1920x1080:rate=60",
+                "-t",
+                "2.5",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&tmp_mp4)
+            .status()
+            .await;
+        if !gen_status.is_ok_and(|s| s.success()) {
+            let _ = tokio::fs::remove_file(&tmp_mp4).await;
+            return;
+        }
+
+        let live_meta = TranscodeMediaMeta {
+            duration_sec: 3,
+            fps: Some(60.0),
+            video_codec: Some("h264".into()),
+            pix_fmt: Some("yuv420p".into()),
+            src_dims: Some((1920, 1080)),
+            no_audio_stream: true,
+            ..TranscodeMediaMeta::default()
+        };
+        let live_sess = HlsSession::create(
+            format!("silent-live-{}", uuid::Uuid::new_v4().simple()),
+            tmp_mp4.clone(),
+            None,
+            live_meta,
+            plan,
+            0,
+            0,
+        )
+        .unwrap();
+        live_sess.spawn_warmup();
+        let init_path = live_sess
+            .get_init_segment_path()
+            .await
+            .expect("60fps 无音轨 HLS init.mp4 应成功落盘");
+        let seg0_path = live_sess
+            .get_media_segment_path(0)
+            .await
+            .expect("60fps 无音轨 HLS seg_0.m4s 应成功落盘");
+        assert!(tokio::fs::metadata(&init_path).await.unwrap().len() > 64);
+        assert!(tokio::fs::metadata(&seg0_path).await.unwrap().len() > 128);
+
+        live_sess.stop_and_cleanup().await;
+        let _ = tokio::fs::remove_file(&tmp_mp4).await;
     }
 }

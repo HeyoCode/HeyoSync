@@ -22,6 +22,7 @@ export interface FfmpegCapabilities {
   hevcEncoder?: string | null;
   hevc10bit?: boolean;
   vulkanLibplacebo?: boolean;
+  cudaHevcPipeline?: boolean;
 }
 
 export interface MediaSubtitleOption {
@@ -178,6 +179,8 @@ export interface MediaSessionDto {
   selectedAudioIndex: number;
   subtitleTracks?: MediaSubtitleOption[];
   resumeSec?: number | null;
+  firewallAllowed?: boolean;
+  serverPort?: number;
 }
 
 export interface TvTrackInfo {
@@ -193,6 +196,17 @@ export interface DlnaPositionInfo {
   volume: number | null;
   bufferedPct: number;
   playerError: string | null;
+  playerErrorCode?:
+    | 'network_blocked'
+    | 'audio_unsupported'
+    | 'video_or_container_unsupported'
+    | 'transcode_failed'
+    | 'other'
+    | string
+    | null;
+  encoderLabel?: string | null;
+  requestCount?: number;
+  firewallAllowed?: boolean;
   speedMbs: number;
   totalSentBytes: number;
   activeStreams: number;
@@ -302,7 +316,7 @@ export interface UpdateProgressEvent {
 }
 
 export const DEFAULT_SNAPSHOT: AppStateSnapshot = {
-  version: '0.3.1',
+  version: '0.3.2',
   hostLanIp: null,
   firewallAllowed: true,
   devices: [],

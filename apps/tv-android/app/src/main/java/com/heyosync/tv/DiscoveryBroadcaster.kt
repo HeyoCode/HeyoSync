@@ -42,8 +42,8 @@ class DiscoveryBroadcaster(
 
     val appVersionName: String
         get() = runCatching {
-            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0.1.8"
-        }.getOrDefault("0.1.8")
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0.1.9"
+        }.getOrDefault("0.1.9")
 
     val appVersionCode: Int
         get() = runCatching {
@@ -54,7 +54,7 @@ class DiscoveryBroadcaster(
                 @Suppress("DEPRECATION")
                 info.versionCode
             }
-        }.getOrDefault(9)
+        }.getOrDefault(10)
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
